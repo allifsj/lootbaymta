@@ -16,13 +16,8 @@ local DIMENSION = resolveDimension()
 local visits = {}
 local readyClients = {}
 local returnOnSpawn = {}
+local noclipStates = {}
 local water
-
-local function message(player, text)
-    if isElement(player) then
-        outputChatBox("[Loot Bay] " .. text, player, 145, 230, 240)
-    end
-end
 
 local function clearVisit(player)
     local previous = visits[player]
@@ -30,6 +25,51 @@ local function clearVisit(player)
     visits[player] = nil
     if isTimer(previous.timer) then killTimer(previous.timer) end
     return previous
+end
+
+local function restoreNoclip(player)
+    local st = noclipStates[player]
+    if not st then return end
+    noclipStates[player] = nil
+    if isElement(st.vehicle) then
+        setElementAlpha(st.vehicle, st.vehAlpha or 255)
+    end
+    if isElement(player) then
+        setElementAlpha(player, st.alpha or 255)
+        setPlayerNametagShowing(player, st.nametag ~= false)
+    end
+end
+
+local function applyNoclip(player, enabled)
+    if not isElement(player) then return end
+    if not enabled then
+        restoreNoclip(player)
+        return
+    end
+    local st = noclipStates[player]
+    if not st then
+        local curAlpha = getElementAlpha(player) or 255
+        st = {
+            alpha = curAlpha > 0 and curAlpha or 255,
+            nametag = isPlayerNametagShowing(player),
+        }
+        noclipStates[player] = st
+    end
+    local veh = getPedOccupiedVehicle(player)
+    if st.vehicle and st.vehicle ~= veh and isElement(st.vehicle) then
+        setElementAlpha(st.vehicle, st.vehAlpha or 255)
+        st.vehicle, st.vehAlpha = nil, nil
+    end
+    if veh and isElement(veh) and st.vehicle ~= veh then
+        local vAlpha = getElementAlpha(veh) or 255
+        st.vehicle = veh
+        st.vehAlpha = vAlpha > 0 and vAlpha or 255
+    end
+    setElementAlpha(player, 0)
+    setPlayerNametagShowing(player, false)
+    if st.vehicle and isElement(st.vehicle) then
+        setElementAlpha(st.vehicle, 0)
+    end
 end
 
 local function leave(player, teleportBack)
@@ -75,56 +115,61 @@ addEventHandler("customMap:leftDimension", resourceRoot, function()
     end
 end)
 
+addEvent("customMap:setNoclip", true)
+addEventHandler("customMap:setNoclip", resourceRoot, function(enabled)
+    if not client or source ~= resourceRoot then return end
+    applyNoclip(client, enabled == true)
+end)
+
 local function enterMap(player)
     if not isElement(player) then return end
-    if visits[player] then
-        if getElementDimension(player) == DIMENSION then
-            message(player, "Você já está em Loot Bay. Use /sairlootbay para voltar.")
-            return
-        end
-        leave(player, false)
+    local existing = visits[player]
+    local previous
+    if existing then
+        if isTimer(existing.timer) then killTimer(existing.timer) end
+        previous = existing
+        previous.pending = true
+    else
+        local x, y, z = getElementPosition(player)
+        local rx, ry, rz = getElementRotation(player)
+        previous = {
+            x = x, y = y, z = z, rx = rx, ry = ry, rz = rz,
+            dimension = getElementDimension(player), interior = getElementInterior(player),
+            frozen = isElementFrozen(player), pending = true,
+        }
     end
-    if not readyClients[player] then
-        message(player, "Aguarde o cliente terminar de baixar e iniciar o mapa.")
-        return
-    end
-    if not isElement(water) then
-        message(player, "O mapa está indisponível. Consulte o log do servidor.")
-        return
-    end
-    if isPedDead(player) or getPedOccupiedVehicle(player) then
-        message(player, "Entre com o personagem vivo e a pé.")
-        return
-    end
-    local x, y, z = getElementPosition(player)
-    local rx, ry, rz = getElementRotation(player)
-    local previous = {
-        x = x, y = y, z = z, rx = rx, ry = ry, rz = rz,
-        dimension = getElementDimension(player), interior = getElementInterior(player),
-        frozen = isElementFrozen(player), pending = true,
-    }
     visits[player] = previous
     returnOnSpawn[player] = nil
-    setElementFrozen(player, true)
-    setElementInterior(player, 0)
-    setElementDimension(player, DIMENSION)
-    setElementPosition(player, GROUND_X, GROUND_Y, Z_OFFSET + GROUND_Z + 1.2)
+
+    local vehicle = getPedOccupiedVehicle(player)
+    if vehicle then removePedFromVehicle(player) end
+
+    if isPedDead(player) then
+        spawnPlayer(player, GROUND_X, GROUND_Y, Z_OFFSET + GROUND_Z + 1.2, 0, getElementModel(player), 0, DIMENSION)
+    else
+        setElementInterior(player, 0)
+        setElementDimension(player, DIMENSION)
+        setElementPosition(player, GROUND_X, GROUND_Y, Z_OFFSET + GROUND_Z + 1.2)
+    end
+    if not noclipStates[player] then
+        setElementFrozen(player, true)
+    end
     setElementVelocity(player, 0, 0, 0)
     triggerClientEvent(player, "customMap:enter", resourceRoot, DIMENSION, Z_OFFSET,
         GROUND_X, GROUND_Y, GROUND_Z + Z_OFFSET)
-    message(player, "Carregando a cidade (na primeira visita os arquivos da região são baixados sob demanda). Use /sairlootbay para cancelar.")
     previous.timer = setTimer(function()
         if not isElement(player) or visits[player] ~= previous then return end
         if getElementDimension(player) ~= DIMENSION then
             leave(player, false)
             return
         end
-        leave(player, true)
-        message(player, "A colisão do ponto de entrada não foi confirmada. Tente novamente ou veja o log do cliente.")
+        previous.pending = false
+        setElementFrozen(player, previous.frozen)
     end, SPAWN_WAIT, 1)
 end
 
-addCommandHandler("lootbay", enterMap)
+addCommandHandler("lootbay", enterMap, false, false)
+addCommandHandler("tp", enterMap, false, false)
 
 addEvent("customMap:groundReady", true)
 addEventHandler("customMap:groundReady", resourceRoot, function()
@@ -134,25 +179,36 @@ addEventHandler("customMap:groundReady", resourceRoot, function()
     visit.pending = false
     if isTimer(visit.timer) then killTimer(visit.timer) end
     setElementFrozen(client, visit.frozen)
-    message(client, "Cidade carregada. Use /sairlootbay para voltar.")
 end)
 
 addCommandHandler("sairlootbay", function(player)
     if not isElement(player) then return end
-    if not visits[player] then
-        message(player, "Você não está em Loot Bay.")
-        return
-    end
+    if not visits[player] then return end
     if getElementDimension(player) ~= DIMENSION then
         leave(player, false)
-        message(player, "Você já saiu da dimensão de Loot Bay.")
         return
     end
     leave(player, true)
-    message(player, "Você saiu de Loot Bay.")
+end, false, false)
+
+addEventHandler("onPlayerVehicleEnter", root, function()
+    if noclipStates[source] then
+        applyNoclip(source, true)
+    end
+end)
+
+addEventHandler("onPlayerVehicleExit", root, function(veh)
+    local st = noclipStates[source]
+    if st and st.vehicle == veh then
+        if isElement(veh) then
+            setElementAlpha(veh, st.vehAlpha or 255)
+        end
+        st.vehicle, st.vehAlpha = nil, nil
+    end
 end)
 
 addEventHandler("onPlayerWasted", root, function()
+    restoreNoclip(source)
     local previous = clearVisit(source)
     if previous then
         returnOnSpawn[source] = previous
@@ -174,12 +230,14 @@ addEventHandler("onPlayerSpawn", root, function()
 end)
 
 addEventHandler("onPlayerQuit", root, function()
+    restoreNoclip(source)
     clearVisit(source)
     readyClients[source], returnOnSpawn[source] = nil, nil
 end)
 
 addEventHandler("onResourceStop", resourceRoot, function()
     for _, player in ipairs(getElementsByType("player")) do
+        restoreNoclip(player)
         if visits[player] then
             leave(player, getElementDimension(player) == DIMENSION)
         elseif returnOnSpawn[player] then

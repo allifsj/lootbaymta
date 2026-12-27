@@ -1,6 +1,4 @@
-# Rob Run · Loot Bay 4.3 para MTA
 
-Mapa para MTA 1.6 com 1.060 posições, 26 setores de longa distância e carregamento por proximidade. O perfil padrão é `auto`.
 
 ![Capa do projeto robrunmtamaps](./capa.png)
 

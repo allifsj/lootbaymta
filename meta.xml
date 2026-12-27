@@ -1,6 +1,6 @@
 <?xml version='1.0' encoding='utf-8'?>
 <meta>
-  <info name="Loot Bay" description="Mapa customizado otimizado (v4.0 — HLOD, PVS, Object Pooling, Adaptive LOD)" type="script" version="4.0.0" />
+  <info name="Loot Bay" description="Mapa customizado refinado (v4.1 — Zero Sobreposições, Sem LODs Duplicados, Texturas Fiéis ao Blender, HLOD, PVS)" type="script" version="4.1.0" />
   <min_mta_version server="1.6.0" client="1.6.0" />
   <settings>
     <setting name="*dimension" value="7300" friendlyname="Dimensão" accept="1-65535" desc="Dimensão reservada para o mapa" />
@@ -35,7 +35,6 @@
   <file src="textures/tex00025.tx" download="false" />
   <file src="textures/tex00026.tx" download="false" />
   <file src="textures/tex00027.tx" download="false" />
-  <file src="textures/tex00028.tx" download="false" />
   <file src="textures/tex00029.tx" download="false" />
   <file src="textures/tex00030.tx" download="false" />
   <file src="textures/tex00031.tx" download="false" />
@@ -176,7 +175,6 @@
   <file src="textures/tex00168.tx" download="false" />
   <file src="textures/tex00169.tx" download="false" />
   <file src="textures/tex00170.tx" download="false" />
-  <file src="textures/tex00171.tx" download="false" />
   <file src="textures/tex00172.tx" download="false" />
   <file src="textures/tex00173.tx" download="false" />
   <file src="textures/tex00174.tx" download="false" />
@@ -244,7 +242,6 @@
   <file src="textures/tex00236.tx" download="false" />
   <file src="textures/tex00237.tx" download="false" />
   <file src="textures/tex00238.tx" download="false" />
-  <file src="textures/tex00239.tx" download="false" />
   <file src="textures/tex00240.tx" download="false" />
   <file src="textures/tex00241.tx" download="false" />
   <file src="textures/tex00242.tx" download="false" />
@@ -324,12 +321,10 @@
   <file src="textures/tex00319.tx" download="false" />
   <file src="textures/tex00320.tx" download="false" />
   <file src="textures/tex00321.tx" download="false" />
-  <file src="textures/tex00322.tx" download="false" />
   <file src="textures/tex00323.tx" download="false" />
   <file src="textures/tex00324.tx" download="false" />
   <file src="textures/tex00325.tx" download="false" />
   <file src="textures/tex00326.tx" download="false" />
-  <file src="textures/tex00327.tx" download="false" />
   <file src="textures/tex00328.tx" download="false" />
   <file src="textures/tex00329.tx" download="false" />
   <file src="textures/tex00330.tx" download="false" />
@@ -354,7 +349,6 @@
   <file src="textures/tex00350.tx" download="false" />
   <file src="textures/tex00351.tx" download="false" />
   <file src="textures/tex00352.tx" download="false" />
-  <file src="textures/tex00353.tx" download="false" />
   <file src="textures/tex00354.tx" download="false" />
   <file src="textures/tex00355.tx" download="false" />
   <file src="textures/tex00356.tx" download="false" />
@@ -476,7 +470,6 @@
   <file src="textures/tex00473.tx" download="false" />
   <file src="textures/tex00474.tx" download="false" />
   <file src="textures/tex00475.tx" download="false" />
-  <file src="textures/tex00476.tx" download="false" />
   <file src="textures/tex00477.tx" download="false" />
   <file src="textures/tex00478.tx" download="false" />
   <file src="textures/tex00479.tx" download="false" />
@@ -585,7 +578,6 @@
   <file src="textures/tex00583.tx" download="false" />
   <file src="textures/tex00584.tx" download="false" />
   <file src="textures/tex00585.tx" download="false" />
-  <file src="textures/tex00586.tx" download="false" />
   <file src="textures/tex00587.tx" download="false" />
   <file src="textures/tex00588.tx" download="false" />
   <file src="textures/tex00589.tx" download="false" />
@@ -616,7 +608,6 @@
   <file src="textures/tex00614.tx" download="false" />
   <file src="textures/tex00615.tx" download="false" />
   <file src="textures/tex00616.tx" download="false" />
-  <file src="textures/tex00617.tx" download="false" />
   <file src="textures/tex00618.tx" download="false" />
   <file src="textures/tex00619.tx" download="false" />
   <file src="textures/tex00620.tx" download="false" />
@@ -645,7 +636,6 @@
   <file src="textures/tex00643.tx" download="false" />
   <file src="textures/tex00644.tx" download="false" />
   <file src="textures/tex00645.tx" download="false" />
-  <file src="textures/tex00646.tx" download="false" />
   <file src="textures/tex00647.tx" download="false" />
   <file src="textures/tex00648.tx" download="false" />
   <file src="textures/tex00649.tx" download="false" />
@@ -743,7 +733,6 @@
   <file src="textures/tex00742.tx" download="false" />
   <file src="textures/tex00743.tx" download="false" />
   <file src="textures/tex00744.tx" download="false" />
-  <file src="textures/tex00745.tx" download="false" />
   <file src="textures/tex00746.tx" download="false" />
   <file src="textures/tex00747.tx" download="false" />
   <file src="textures/tex00748.tx" download="false" />
@@ -933,7 +922,6 @@
   <file src="textures/tex00933.tx" download="false" />
   <file src="textures/tex00934.tx" download="false" />
   <file src="textures/tex00935.tx" download="false" />
-  <file src="textures/tex00936.tx" download="false" />
   <file src="textures/tex00937.tx" download="false" />
   <file src="textures/tex00938.tx" download="false" />
   <file src="textures/tex00939.tx" download="false" />
@@ -1042,13 +1030,10 @@
   <file src="textures/tex01044.tx" download="false" />
   <file src="textures/tex01045.tx" download="false" />
   <file src="textures/tex01046.tx" download="false" />
-  <file src="textures/tex01047.tx" download="false" />
   <file src="textures/tex01048.tx" download="false" />
   <file src="textures/tex01049.tx" download="false" />
   <file src="textures/tex01050.tx" download="false" />
   <file src="textures/tex01051.tx" download="false" />
-  <file src="textures/tex01052.tx" download="false" />
-  <file src="textures/tex01053.tx" download="false" />
   <file src="textures/tex01054.tx" download="false" />
   <file src="textures/tex01055.tx" download="false" />
   <file src="textures/tex01056.tx" download="false" />
@@ -1062,8 +1047,6 @@
   <file src="textures/tex01064.tx" download="false" />
   <file src="textures/tex01065.tx" download="false" />
   <file src="textures/tex01066.tx" download="false" />
-  <file src="textures/tex01067.tx" download="false" />
-  <file src="textures/tex01068.tx" download="false" />
   <file src="textures/tex01069.tx" download="false" />
   <file src="textures/tex01070.tx" download="false" />
   <file src="textures/tex01071.tx" download="false" />
@@ -1145,7 +1128,6 @@
   <file src="textures/tex01147.tx" download="false" />
   <file src="textures/tex01148.tx" download="false" />
   <file src="textures/tex01149.tx" download="false" />
-  <file src="textures/tex01150.tx" download="false" />
   <file src="textures/tex01151.tx" download="false" />
   <file src="textures/tex01152.tx" download="false" />
   <file src="textures/tex01153.tx" download="false" />
@@ -1153,7 +1135,6 @@
   <file src="textures/tex01155.tx" download="false" />
   <file src="textures/tex01156.tx" download="false" />
   <file src="textures/tex01157.tx" download="false" />
-  <file src="textures/tex01158.tx" download="false" />
   <file src="textures/tex01159.tx" download="false" />
   <file src="textures/tex01160.tx" download="false" />
   <file src="textures/tex01161.tx" download="false" />
@@ -1249,7 +1230,6 @@
   <file src="textures/tex01251.tx" download="false" />
   <file src="textures/tex01252.tx" download="false" />
   <file src="textures/tex01253.tx" download="false" />
-  <file src="textures/tex01254.tx" download="false" />
   <file src="textures/tex01255.tx" download="false" />
   <file src="textures/tex01256.tx" download="false" />
   <file src="textures/tex01257.tx" download="false" />
@@ -1269,7 +1249,6 @@
   <file src="textures/tex01271.tx" download="false" />
   <file src="textures/tex01272.tx" download="false" />
   <file src="textures/tex01273.tx" download="false" />
-  <file src="textures/tex01274.tx" download="false" />
   <file src="textures/tex01275.tx" download="false" />
   <file src="textures/tex01276.tx" download="false" />
   <file src="textures/tex01277.tx" download="false" />
@@ -1279,7 +1258,6 @@
   <file src="textures/tex01281.tx" download="false" />
   <file src="textures/tex01282.tx" download="false" />
   <file src="textures/tex01283.tx" download="false" />
-  <file src="textures/tex01284.tx" download="false" />
   <file src="textures/tex01285.tx" download="false" />
   <file src="textures/tex01286.tx" download="false" />
   <file src="textures/tex01287.tx" download="false" />
@@ -1288,7 +1266,6 @@
   <file src="textures/tex01290.tx" download="false" />
   <file src="textures/tex01291.tx" download="false" />
   <file src="textures/tex01292.tx" download="false" />
-  <file src="textures/tex01293.tx" download="false" />
   <file src="textures/tex01294.tx" download="false" />
   <file src="textures/tex01295.tx" download="false" />
   <file src="textures/tex01296.tx" download="false" />
@@ -1301,7 +1278,6 @@
   <file src="textures/tex01303.tx" download="false" />
   <file src="textures/tex01304.tx" download="false" />
   <file src="textures/tex01305.tx" download="false" />
-  <file src="textures/tex01306.tx" download="false" />
   <file src="textures/tex01307.tx" download="false" />
   <file src="textures/tex01308.tx" download="false" />
   <file src="textures/tex01309.tx" download="false" />
@@ -1321,7 +1297,6 @@
   <file src="textures/tex01323.tx" download="false" />
   <file src="textures/tex01324.tx" download="false" />
   <file src="textures/tex01325.tx" download="false" />
-  <file src="textures/tex01326.tx" download="false" />
   <file src="textures/tex01327.tx" download="false" />
   <file src="textures/tex01328.tx" download="false" />
   <file src="textures/tex01329.tx" download="false" />

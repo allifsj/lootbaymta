@@ -1,39 +1,19 @@
--- Loot Bay v4.0 — HLOD, PVS, Occlusion/Frustum Culling, Object Pooling,
--- Adaptive LOD, Adaptive Streaming, Time Slicing & Invisible Noclip (MTA:SA 1.6.0+)
-
-local GRID_CELL = 128
-local TICK_MS = 50
-local RETRY_MS = 5000
-
-local MAX_INFLIGHT_NET = 16
-local INITIAL_MAX_INFLIGHT_NET = 14
-local MAX_INFLIGHT_CACHED = 64
-
-local INITIAL_LOAD_PER_TICK = 8
-local INITIAL_MAX_TICK_CPU_MS = 28
-local UNLOAD_PER_TICK = 8
-
-local MIN_LOD_DISTANCE = 95
+-- Loot Bay 4.3 | MTA:SA 1.6
+local GRID_CELL, TICK_MS, RETRY_MS = 128, 50, 5000
+local MAX_INFLIGHT, REQUESTS_PER_TICK = 24, 18
+local UNLOAD_PER_TICK, LOD_PER_TICK = 4, 10
 local MAX_LOD_DISTANCE = 300
-local LOD_MARGIN = 115
-
-local HLOD_MAX_DIST = 640
-local HLOD_HIDE_DIST = 155
-local HLOD_COVERAGE_HIDE = 0.72
-local HLOD_MAX_PER_TICK = 2
-
-local POOL_DIM = 65534
-local MAX_HIGH_POOL = 64
-local MAX_LOD_POOL = 16
-
-local SAFETY_COLLISION_DIST = 72
-local MOVE_DIRTY_SQ = 2.5 * 2.5
-local CAM_DIRTY_DOT = 0.965 -- ~15 deg
-
+local HLOD_MAX_DIST, HLOD_HIDE_DIST = 640, 155
+local HLOD_COVERAGE_HIDE, HLOD_MAX_PER_TICK = 0.72, 1
+local POOL_DIM, MAX_HIGH_POOL, MAX_LOD_POOL = 65534, 56, 8
+local SAFETY_COLLISION_DIST = 55
+local MOVE_DIRTY_SQ, CAM_DIRTY_DOT = 3 * 3, 0.965
+-- Floor intersecting (25, -110, 3.45), checked against COL3 in test_streaming.py.
+local SPAWN_FLOOR = "obj_0083"
 local PRESETS = {
-    alto  = {label = "Alto",  radiusScale = 1.08, lodScale = 1.08, maxModels = 220, loadPerTick = 3, cpuMs = 6},
-    medio = {label = "Médio", radiusScale = 0.88, lodScale = 0.90, maxModels = 165, loadPerTick = 2, cpuMs = 4},
-    baixo = {label = "Baixo", radiusScale = 0.68, lodScale = 0.72, maxModels = 120, loadPerTick = 1, cpuMs = 3},
+    alto  = {label = "Alto",  radiusScale = 1.23, lodScale = 1.08, maxModels = 210, loadPerTick = 3, cpuMs = 5, texCap = 512},
+    medio = {label = "Médio", radiusScale = 0.88, lodScale = 0.90, maxModels = 132, loadPerTick = 2, cpuMs = 4, texCap = 256},
+    baixo = {label = "Baixo", radiusScale = 0.66, lodScale = 0.72, maxModels = 96, loadPerTick = 2, cpuMs = 3, texCap = 128},
 }
 
 local schar = string.char
@@ -66,23 +46,81 @@ local RW_VER = schar(0xFF, 0xFF, 0x03, 0x18)
 local TXD_EXT = u32le(0x03) .. u32le(0) .. RW_VER
 local txdParts = {}
 
-local function readRawFile(path)
-    local f = fileOpen(path, true)
-    if not f then return nil end
-    local sz = fileGetSize(f)
-    local data = sz > 0 and fileRead(f, sz) or nil
-    fileClose(f)
-    return data
+-- Native D3D9 chunks already contain filtered DXT mipmaps. Seek straight to the
+-- chosen level and keep the remaining levels, alpha and addressing unchanged.
+local function readTexture(f, size, cap)
+    if size < 124 then return nil end
+    -- Fast path for the small, full mip chains in this export.
+    if cap >= 512 or (cap >= 256 and size <= 43864) or size <= 11092 then
+        local raw = fileRead(f, size)
+        if raw and #raw == size then return raw end
+        return nil
+    end
+    local hdr = fileRead(f, 112)
+    if not hdr or #hdr ~= 112 then return nil end
+    local fmt = hdr:sub(101, 104)
+    local w, hiW, h, hiH, depth, levels = hdr:byte(105, 110)
+    w, h = w + hiW * 256, h + hiH * 256
+    local skip = 0
+    if hdr:byte(25) == 9 and (fmt == "DXT1" or fmt == "DXT5") then
+        local block = fmt == "DXT1" and 8 or 16
+        while levels > 1 and (w > cap or h > cap) do
+            skip = skip + 4 + ceil(w / 4) * ceil(h / 4) * block
+            w, h, levels = max(1, floor(w / 2)), max(1, floor(h / 2)), levels - 1
+        end
+    end
+    if skip > 0 then
+        size = size - skip
+        if size < 124 or fileSetPos(f, 112 + skip) ~= 112 + skip then return nil end
+        -- Rewrite native texture and nested struct lengths, size and mip count.
+        hdr = hdr:sub(1, 4) .. u32le(size - 12) .. hdr:sub(9, 16) .. u32le(size - 36)
+            .. hdr:sub(21, 104) .. u16le(w) .. u16le(h) .. schar(depth, levels) .. hdr:sub(111)
+    end
+    local data = fileRead(f, size - 112)
+    if data and #data == size - 112 then return hdr .. data end
 end
 
-local function buildTXD(texPaths)
+-- Count references while registering models. Rare textures bypass the cache
+-- so a large one-off model never evicts the textures used across the city.
+local textureUses = {}
+local CACHE_BYTES = 6 * 1024 * 1024
+local textureCache, cachedBytes, cachedCap = {}, 0, nil
+
+local function clearTextureCache()
+    textureCache, cachedBytes, cachedCap = {}, 0, nil
+end
+
+local function readRawFile(path, cap)
+    if cachedCap ~= cap then
+        clearTextureCache()
+        cachedCap = cap
+    end
+    local cached = textureCache[path]
+    if cached then return cached end
+    local f = fileOpen(path, true)
+    if not f then return nil end
+    local chunk = readTexture(f, fileGetSize(f), cap)
+    fileClose(f)
+    -- Thresholds fit the most shared textures at each mip level in 6 MiB.
+    local minUses = cap >= 512 and 26 or (cap >= 256 and 15 or 4)
+    if chunk and (textureUses[path] or 0) >= minUses and cachedBytes + #chunk <= CACHE_BYTES then
+        textureCache[path] = chunk
+        cachedBytes = cachedBytes + #chunk
+    end
+    return chunk
+end
+
+local function buildTXD(texPaths, cap)
     local count = #texPaths
     if count == 0 then return nil end
     local bodyLen = 16 + 12
     txdParts[2] = u32le(0x01) .. u32le(4) .. RW_VER .. u16le(count) .. u16le(2)
     for i = 1, count do
-        local chunk = readRawFile(texPaths[i])
-        if not chunk then return nil end
+        local chunk = readRawFile(texPaths[i], cap)
+        if not chunk then
+            for j = 2, i + 1 do txdParts[j] = nil end
+            return nil
+        end
         txdParts[i + 2] = chunk
         bodyLen = bodyLen + #chunk
     end
@@ -93,24 +131,10 @@ local function buildTXD(texPaths)
     return out
 end
 
--- Size-adaptive base load/keep/LOD distances
+-- Distance is measured from the nearest edge of the model, including its COL.
 local function computeModelRadii(radius)
-    local loadR
-    if radius < 12 then
-        loadR = 92
-    elseif radius < 45 then
-        loadR = 92 + (radius - 12) * (113 / 33)
-    else
-        loadR = 210
-    end
-    local keepR = loadR + 34
-    local lodDist = max(MIN_LOD_DISTANCE, min(MAX_LOD_DISTANCE, ceil(radius + LOD_MARGIN)))
-    if radius < 15 then
-        lodDist = min(lodDist, 125)
-    elseif radius < 35 then
-        lodDist = min(lodDist, 185)
-    end
-    return loadR, keepR, lodDist
+    local loadR = min(138, 58 + radius * 0.95)
+    return loadR, loadR + 25, min(MAX_LOD_DISTANCE, ceil(radius + 110))
 end
 
 -- Build model registry, 2D spatial hash grid, HLOD sectors, and PVS table once at start
@@ -119,7 +143,7 @@ local placements = {}
 local spatialGrid = {}
 local hlods = {}
 local pvsTable = {}
-local maxModelRadius = 0
+local dependents = {}
 
 local function gridKey(cx, cy)
     return cx * 4096 + cy
@@ -127,7 +151,7 @@ end
 
 if type(customMapModels) == "table" and type(customMapData) == "table" then
     for name, m in pairs(customMapModels) do
-        local alpha, solid, tids, radius, tris, texKB = m[1], m[2], m[3], m[4], m[5] or 0, m[6] or 0
+        local alpha, solid, tids, radius, tris = m[1], m[2], m[3], m[4], m[5] or 0
         local files = {}
         if solid then files[#files + 1] = "models/" .. name .. ".col" end
         local texPaths = {}
@@ -139,6 +163,7 @@ if type(customMapModels) == "table" and type(customMapData) == "table" then
             for i = 1, texCount do
                 local tid = tids[i]
                 local tpath = ("textures/tex%05d.tx"):format(tid)
+                textureUses[tpath] = (textureUses[tpath] or 0) + 1
                 texPaths[i] = tpath
                 texSet[tid] = true
                 files[#files + 1] = tpath
@@ -148,15 +173,20 @@ if type(customMapModels) == "table" and type(customMapData) == "table" then
         end
         files[#files + 1] = "models/" .. name .. ".dff"
         local loadR, keepR, lodDist = computeModelRadii(radius)
-        if radius > maxModelRadius then maxModelRadius = radius end
         modelSpecs[name] = {
             name = name, alpha = alpha, solid = solid,
             texIds = tids or {}, texSet = texSet, texCount = texCount,
             texPaths = texPaths, txdKey = txdKey,
-            radius = radius, tris = tris, texKB = texKB,
+            radius = radius, tris = tris,
             loadR = loadR, keepR = keepR, lodDist = lodDist,
-            files = files, fileCount = #files,
+            files = files, fileCount = #files, missing = #files,
         }
+        for i = 1, #files do
+            local path = files[i]
+            local list = dependents[path] or {}
+            list[#list + 1] = modelSpecs[name]
+            dependents[path] = list
+        end
     end
 
     for i = 1, #customMapData do
@@ -172,11 +202,17 @@ if type(customMapModels) == "table" and type(customMapData) == "table" then
                 lastStamp = 0, priority = 0,
             }
             placements[i] = p
-            local r = spec.radius
-            local minCX = floor((x - r) / GRID_CELL)
-            local maxCX = floor((x + r) / GRID_CELL)
-            local minCY = floor((y - r) / GRID_CELL)
-            local maxCY = floor((y + r) / GRID_CELL)
+            local box = customMapBounds and customMapBounds[spec.name]
+            if box and rz == 0 then
+                p.minX, p.minY, p.minZ = x + box[1]/10, y + box[2]/10, z + box[3]/10
+                p.maxX, p.maxY, p.maxZ = x + box[4]/10, y + box[5]/10, z + box[6]/10
+            else
+                local r = spec.radius
+                p.minX, p.minY, p.minZ = x-r, y-r, z-r
+                p.maxX, p.maxY, p.maxZ = x+r, y+r, z+r
+            end
+            local minCX, maxCX = floor(p.minX / GRID_CELL), floor(p.maxX / GRID_CELL)
+            local minCY, maxCY = floor(p.minY / GRID_CELL), floor(p.maxY / GRID_CELL)
             for cx = minCX, maxCX do
                 for cy = minCY, maxCY do
                     local gk = gridKey(cx, cy)
@@ -219,6 +255,7 @@ if type(customMapModels) == "table" and type(customMapData) == "table" then
         pvsTable = customMapPVS
     end
 
+    customMapBounds = nil
     customMapModels = nil
     customMapData = nil
     customMapHLODs = nil
@@ -235,45 +272,49 @@ local objects = {}          -- [objectElement] = placement
 local retryAt, warned = {}, {}
 local readyFiles, downloading, downloadRetryAt, downloadWarned = {}, {}, {}, {}
 
--- Object Pools (eliminates createObject/destroyElement spikes while moving!)
+-- Reuse a small number of streamed-out object elements during a visit.
 local highPool = {}
 local lodPool = {}
 local poolReuseHits = 0
 
 local loadedPlacementCount = 0
-local loadedModelCount = 0
 local loadedHLODCount = 0
 local activeTris = 0
-local activeVramKB = 0
+local activeTxdKB = 0
 local txdSupersetHits = 0
 local pvsCulledCount = 0
-local inflightNet = 0
-local inflightCached = 0
+local inflight = 0
+local lastStreamMs, peakStreamMs = 0, 0
 
 local visit
 local savedOcclusions
-local renderAttached = false
+local renderAttached, hudAttached = false, false
 local statsVisible = false
-local screenW, screenH = guiGetScreenSize()
+local screenW = guiGetScreenSize()
+local hudLines, hudRefresh = {}, 0
+local framePeak, slowFrames, shownPeak, shownSlow, frameWindow = 0, 0, 0, 0, 0
 
 -- Adaptive FPS, Adaptive LOD & preset state
 local perfMode = "auto"
-local autoScale = 1.0
+local autoScale = 0.92
 local autoLodScale = 1.0
 local appliedLodScale = 1.0
-local autoMaxModels = 200
-local smoothFPS = 60
+local autoMaxModels = 140
+local smoothFPS, frameMs = 60, 1000 / 60
 local lastAutoAdjust = 0
 
--- Spatial query scratch tables (reused every tick -> zero GC churn!)
+-- Spatial queries are independent of download and load progress.
 local queryStamp = 0
 local nearby = {}
 local nearbyCount = 0
 local wanted = {}
 local lastQX, lastQY, lastQZ = 1e9, 1e9, 1e9
 local lastCamFX, lastCamFY = 0, 1
-local dirtyWork = true
-local pendingDownloads = false
+local lastPX, lastPY = 1e9, 1e9
+local dirtyQuery, dirtyWork = true, true
+local nextRetry, selectedCount, modelLimit = nil, 0, 0
+local lodQueue = {}
+local disableNoclip
 
 local function destroy(element)
     if isElement(element) then destroyElement(element) end
@@ -291,12 +332,15 @@ local function acquirePooledObject(modelId, x, y, z, rz, dim, solid, isLowLOD)
         end
     end
     if obj then
-        poolReuseHits = poolReuseHits + 1
-        setElementModel(obj, modelId)
-        setElementDimension(obj, dim)
-        setElementPosition(obj, x, y, z)
-        setElementRotation(obj, 0, 0, rz)
-    else
+        if setElementModel(obj, modelId) and setElementPosition(obj, x, y, z)
+            and setElementRotation(obj, 0, 0, rz) and setElementDimension(obj, dim) then
+            poolReuseHits = poolReuseHits + 1
+        else
+            destroyElement(obj)
+            obj = nil
+        end
+    end
+    if not obj then
         obj = createObject(modelId, x, y, z, 0, 0, rz, isLowLOD == true)
         if not isElement(obj) or not setElementDimension(obj, dim) then
             destroy(obj)
@@ -315,9 +359,13 @@ local function releasePooledObject(obj, isLowLOD)
     local cap = isLowLOD and MAX_LOD_POOL or MAX_HIGH_POOL
     if visit and #pool < cap then
         setElementCollisionsEnabled(obj, false)
-        setElementDimension(obj, POOL_DIM)
-        setElementPosition(obj, 0, 0, -500)
-        pool[#pool + 1] = obj
+        -- A pooled object must no longer own the dynamic ID when we free it.
+        if setElementDimension(obj, POOL_DIM) and setElementPosition(obj, 0, 0, -500)
+            and setElementModel(obj, 1337) then
+            pool[#pool + 1] = obj
+        else
+            destroyElement(obj)
+        end
     else
         destroyElement(obj)
     end
@@ -340,19 +388,31 @@ local function getActiveSettings()
         return pr.radiusScale, pr.lodScale, pr.maxModels, pr.loadPerTick, pr.cpuMs
     end
     local loadPerTick = smoothFPS >= 48 and 3 or (smoothFPS >= 34 and 2 or 1)
-    local cpuMs = smoothFPS >= 48 and 6 or (smoothFPS >= 34 and 4 or 3)
+    local cpuMs = smoothFPS >= 48 and 4 or (smoothFPS >= 34 and 3 or 2)
     return autoScale, autoLodScale, autoMaxModels, loadPerTick, cpuMs
 end
 
--- Adaptive LOD update (time-sliced when lodScale changes!)
-local function applyAdaptiveLOD(targetLodScale)
-    if abs(targetLodScale - appliedLodScale) < 0.04 then return end
-    appliedLodScale = targetLodScale
-    for spec, slot in pairs(loadedModels) do
-        if slot.id then
-            local dist = max(75, min(MAX_LOD_DISTANCE, floor(spec.lodDist * targetLodScale + 0.5)))
-            if slot.appliedLod ~= dist then
-                engineSetModelLODDistance(slot.id, dist)
+local function lodFor(spec, scale)
+    -- A large ground mesh must still be visible when standing on its edge.
+    return min(MAX_LOD_DISTANCE, max(75, ceil(spec.radius + 40), floor(spec.lodDist * scale + 0.5)))
+end
+
+local function applyAdaptiveLOD(scale)
+    if abs(scale - appliedLodScale) < 0.01 then return end
+    appliedLodScale = scale
+    lodQueue = {}
+    for spec in pairs(loadedModels) do lodQueue[#lodQueue + 1] = spec end
+end
+
+local function flushLOD(start, budget)
+    for i = 1, min(LOD_PER_TICK, #lodQueue) do
+        if getTickCount() - start >= budget then return end
+        local spec = lodQueue[#lodQueue]
+        lodQueue[#lodQueue] = nil
+        local slot = loadedModels[spec]
+        if slot then
+            local dist = lodFor(spec, appliedLodScale)
+            if slot.appliedLod ~= dist and engineSetModelLODDistance(slot.id, dist) then
                 slot.appliedLod = dist
             end
         end
@@ -361,67 +421,76 @@ end
 
 local function onPreRender(dt)
     if dt > 0 and dt < 500 then
-        local instFPS = 1000 / dt
-        smoothFPS = smoothFPS * 0.92 + instFPS * 0.08
+        frameMs = frameMs * 0.96 + dt * 0.04
+        smoothFPS = 1000 / frameMs
+    end
+    if statsVisible and dt > 0 then
+        frameWindow = frameWindow + dt
+        framePeak = max(framePeak, dt)
+        if dt > 50 then slowFrames = slowFrames + 1 end
+        if frameWindow >= 2000 then
+            shownPeak, shownSlow = framePeak, slowFrames
+            frameWindow, framePeak, slowFrames = 0, 0, 0
+        end
     end
     if perfMode == "auto" and visit and not visit.waiting then
         local now = getTickCount()
         if now - lastAutoAdjust >= 2000 then
             lastAutoAdjust = now
-            local prevScale, prevMax, prevLod = autoScale, autoMaxModels, autoLodScale
-            if smoothFPS < 30 then
-                autoScale = max(0.70, autoScale - 0.06)
-                autoLodScale = max(0.68, autoLodScale - 0.07)
-                autoMaxModels = max(125, autoMaxModels - 15)
-            elseif smoothFPS < 38 then
-                autoScale = max(0.78, autoScale - 0.03)
-                autoLodScale = max(0.76, autoLodScale - 0.04)
-                autoMaxModels = max(145, autoMaxModels - 8)
+            local prevScale, prevMax = autoScale, autoMaxModels
+            if smoothFPS < 38 then
+                local step = smoothFPS < 30 and 2 or 1
+                autoScale = max(0.66, autoScale - 0.04 * step)
+                autoLodScale = max(0.72, autoLodScale - 0.04 * step)
+                autoMaxModels = max(96, autoMaxModels - 8 * step)
             elseif smoothFPS > 54 then
-                autoScale = min(1.06, autoScale + 0.03)
-                autoLodScale = min(1.08, autoLodScale + 0.04)
-                autoMaxModels = min(215, autoMaxModels + 8)
+                autoScale = min(1.0, autoScale + 0.02)
+                autoLodScale = min(1.0, autoLodScale + 0.02)
+                autoMaxModels = min(155, autoMaxModels + 4)
             end
-            if autoLodScale ~= prevLod then
-                applyAdaptiveLOD(autoLodScale)
-            end
-            if autoScale ~= prevScale or autoMaxModels ~= prevMax then
-                dirtyWork = true
-            end
+            applyAdaptiveLOD(autoLodScale)
+            if autoScale ~= prevScale or autoMaxModels ~= prevMax then dirtyQuery = true end
         end
     end
 end
 
 local function drawHUD()
     if not visit or not statsVisible then return end
-    local rScale, lScale, maxM = getActiveSettings()
-    local modeLabel = perfMode == "auto" and ("Auto (%.0f%% / LOD %.0f%%)"):format(rScale * 100, lScale * 100) or PRESETS[perfMode].label
-    local lines = {
-        ("Loot Bay v4.0 | FPS: %d | %s"):format(floor(smoothFPS + 0.5), modeLabel),
-        ("Objs: %d/%d (Mdl: %d) | HLOD: %d | Pool: %d"):format(loadedPlacementCount, maxM, loadedModelCount, loadedHLODCount, poolReuseHits),
-        ("Tris: %.1fK | TXDs: %d (Reuso: %d) | VRAM: %.1fMB"):format(activeTris / 1000, #dictList, txdSupersetHits, activeVramKB / 1024),
-        ("PVS Culled: %d | DL: %d rede / %d cache"):format(pvsCulledCount, inflightNet, inflightCached),
-    }
-    local bx, by, bw, bh = screenW - 365, 16, 350, 86
+    local now = getTickCount()
+    if now >= hudRefresh then
+        hudRefresh = now + 250
+        local rScale, lScale, maxM = getActiveSettings()
+        local mode = perfMode == "auto" and ("Auto %.0f%% / LOD %.0f%%"):format(rScale * 100, lScale * 100) or PRESETS[perfMode].label
+        hudLines[1] = ("Loot Bay 4.3 | FPS: %d | %s"):format(floor(smoothFPS + 0.5), mode)
+        hudLines[2] = ("Quadros (2 s): pico %.0f ms | acima de 50 ms: %d"):format(shownPeak, shownSlow)
+        hudLines[3] = ("Objetos: %d/%d | HLOD: %d | Pool: %d"):format(loadedPlacementCount, maxM, loadedHLODCount, poolReuseHits)
+        hudLines[4] = ("Tris: %.1fK | TXDs: %d (reuso: %d) | %.1f MiB"):format(activeTris / 1000, #dictList, txdSupersetHits, activeTxdKB / 1024)
+        hudLines[5] = ("PVS: %d | Fila: %d | Streaming: %d ms (pico %d)"):format(pvsCulledCount, inflight, lastStreamMs, peakStreamMs)
+    end
+    local bx, by, bw, bh = screenW - 375, 16, 360, 104
     dxDrawRectangle(bx, by, bw, bh, tocolor(10, 14, 20, 185))
     dxDrawRectangle(bx, by, 3, bh, tocolor(145, 230, 240, 230))
     local ty = by + 7
-    for i = 1, #lines do
-        dxDrawText(lines[i], bx + 10, ty, bx + bw - 8, ty + 18, tocolor(225, 242, 248, 255), 0.95, "default-bold", "left", "top")
+    for i = 1, #hudLines do
+        dxDrawText(hudLines[i], bx + 10, ty, bx + bw - 8, ty + 18, tocolor(225, 242, 248, 255), 0.95, "default-bold", "left", "top")
         ty = ty + 18
     end
 end
 
 local function updateRenderHooks()
-    local need = visit ~= nil and (statsVisible or perfMode == "auto")
-    if need and not renderAttached then
-        addEventHandler("onClientPreRender", root, onPreRender)
-        addEventHandler("onClientRender", root, drawHUD)
-        renderAttached = true
-    elseif not need and renderAttached then
-        removeEventHandler("onClientPreRender", root, onPreRender)
-        removeEventHandler("onClientRender", root, drawHUD)
-        renderAttached = false
+    local hud = visit ~= nil and statsVisible
+    local need = hud or (visit ~= nil and perfMode == "auto")
+    if need ~= renderAttached then
+        local hook = need and addEventHandler or removeEventHandler
+        hook("onClientPreRender", root, onPreRender)
+        renderAttached = need
+    end
+    if hud ~= hudAttached then
+        local hook = hud and addEventHandler or removeEventHandler
+        hook("onClientRender", root, drawHUD)
+        hudAttached = hud
+        hudRefresh = 0
+        framePeak, slowFrames, shownPeak, shownSlow, frameWindow = 0, 0, 0, 0, 0
     end
 end
 
@@ -441,7 +510,7 @@ local function restoreEnvironment()
     end
 end
 
--- TXD Texture Streaming with exact lookup + zero-VRAM superset reuse
+-- TXDs may be shared across models while their elements are alive.
 local function isSubset(subIds, superSet)
     for i = 1, #subIds do
         if not superSet[subIds[i]] then return false end
@@ -449,44 +518,43 @@ local function isSubset(subIds, superSet)
     return true
 end
 
-local function acquireTXD(spec)
-    if spec.texCount == 0 then return nil, true end
-    local exact = dictionaries[spec.txdKey]
-    if exact then
-        exact.users = exact.users + 1
-        return exact, true
-    end
-    local bestEntry
-    local bestCount = 1e9
-    local needCount = spec.texCount
-    local subIds = spec.texIds
-    for i = 1, #dictList do
-        local entry = dictList[i]
-        if entry.texCount >= needCount and entry.texCount < bestCount then
-            if isSubset(subIds, entry.texSet) then
-                bestEntry = entry
-                bestCount = entry.texCount
-                if bestCount == needCount then break end
+local function acquireTXD(spec, id, private)
+    local cap = perfMode == "auto" and 256 or PRESETS[perfMode].texCap
+    local key = cap .. ":" .. spec.txdKey
+    -- MTA can recycle a model ID before the last user of a shared TXD leaves.
+    -- Re-importing the same TXD element into that ID can then fail.
+    if not private then
+        local best = dictionaries[key]
+        if not best or best.usedIds[id] then
+            best = nil
+            for i = 1, #dictList do
+                local entry = dictList[i]
+                if entry.cap == cap and not entry.usedIds[id] and entry.texCount >= spec.texCount
+                    and (not best or entry.texCount < best.texCount) and isSubset(spec.texIds, entry.texSet) then
+                    best = entry
+                    if best.texCount == spec.texCount then break end
+                end
             end
         end
+        if best then
+            best.users = best.users + 1
+            best.usedIds[id] = true
+            txdSupersetHits = txdSupersetHits + 1
+            return best
+        end
     end
-    if bestEntry then
-        bestEntry.users = bestEntry.users + 1
-        txdSupersetHits = txdSupersetHits + 1
-        return bestEntry, true
-    end
-    local txdRaw = buildTXD(spec.texPaths)
-    local element = txdRaw and engineLoadTXD(txdRaw, false) or false
-    if not element then return nil, false end
+    local txdRaw = buildTXD(spec.texPaths, cap)
+    local element = txdRaw and engineLoadTXD(txdRaw, false)
+    if not element then return nil end
     local entry = {
-        key = spec.txdKey, element = element,
+        key = key, element = element, cap = cap, usedIds = {[id] = true},
         texSet = spec.texSet, texCount = spec.texCount,
-        texKB = spec.texKB, users = 1,
+        texKB = #txdRaw / 1024, users = 1,
     }
-    dictionaries[spec.txdKey] = entry
+    dictionaries[key] = entry
     dictList[#dictList + 1] = entry
-    activeVramKB = activeVramKB + entry.texKB
-    return entry, true
+    activeTxdKB = activeTxdKB + entry.texKB
+    return entry
 end
 
 local function releaseTXD(entry)
@@ -494,8 +562,8 @@ local function releaseTXD(entry)
     entry.users = entry.users - 1
     if entry.users <= 0 then
         destroy(entry.element)
-        dictionaries[entry.key] = nil
-        activeVramKB = max(0, activeVramKB - entry.texKB)
+        if dictionaries[entry.key] == entry then dictionaries[entry.key] = nil end
+        activeTxdKB = max(0, activeTxdKB - entry.texKB)
         for i = 1, #dictList do
             if dictList[i] == entry then
                 dictList[i] = dictList[#dictList]
@@ -514,7 +582,6 @@ local function destroyModelSlot(spec, slot)
     if slot.txdEntry then releaseTXD(slot.txdEntry) end
     if loadedModels[spec] == slot then
         loadedModels[spec] = nil
-        loadedModelCount = max(0, loadedModelCount - 1)
     end
 end
 
@@ -536,15 +603,24 @@ local function acquireModelSlot(spec)
         end
     end
     if spec.texCount > 0 then
-        local txdEntry, ok = acquireTXD(spec)
-        if not ok or not txdEntry then
+        local txd = acquireTXD(spec, id)
+        if not txd then
             destroyModelSlot(spec, slot)
             return nil, "TXD"
         end
-        slot.txdEntry = txdEntry
-        if not engineImportTXD(txdEntry.element, id) then
-            destroyModelSlot(spec, slot)
-            return nil, "engineImportTXD"
+        slot.txdEntry = txd
+        if not engineImportTXD(txd.element, id) then
+            if txd.users > 1 then
+                releaseTXD(txd)
+                slot.txdEntry = acquireTXD(spec, id, true)
+            else
+                destroyModelSlot(spec, slot)
+                return nil, "engineImportTXD"
+            end
+            if not slot.txdEntry or not engineImportTXD(slot.txdEntry.element, id) then
+                destroyModelSlot(spec, slot)
+                return nil, "engineImportTXD"
+            end
         end
     end
     slot.dff = engineLoadDFF(stem .. ".dff")
@@ -553,11 +629,10 @@ local function acquireModelSlot(spec)
         return nil, "DFF"
     end
     local _, lScale = getActiveSettings()
-    local effLod = max(75, min(MAX_LOD_DISTANCE, floor(spec.lodDist * lScale + 0.5)))
+    local effLod = lodFor(spec, lScale)
     engineSetModelLODDistance(id, effLod)
     slot.appliedLod = effLod
     loadedModels[spec] = slot
-    loadedModelCount = loadedModelCount + 1
     return slot, nil
 end
 
@@ -599,7 +674,7 @@ local function unloadPlacement(p)
     activeTris = max(0, activeTris - st.spec.tris)
 end
 
--- Sector HLOD load/unload (zero textures, untextured vertex-colored distant silhouettes!)
+-- Vertex-colored, untextured sector silhouettes.
 local function unloadHLOD(h)
     local st = loadedHLODs[h]
     if not st then return end
@@ -634,6 +709,9 @@ local function loadHLOD(h)
 end
 
 local function clear()
+    clearTextureCache()
+    lodQueue = {}
+    poolReuseHits, lastStreamMs, peakStreamMs = 0, 0, 0
     for p in pairs(loadedPlacements) do
         unloadPlacement(p)
     end
@@ -645,67 +723,59 @@ local function clear()
     end
     drainPools()
     loadedPlacementCount = 0
-    loadedModelCount = 0
     loadedHLODCount = 0
     activeTris = 0
-    activeVramKB = 0
+    activeTxdKB = 0
     txdSupersetHits = 0
     pvsCulledCount = 0
     retryAt, warned = {}, {}
     lastQX, lastQY, lastQZ = 1e9, 1e9, 1e9
-    dirtyWork = true
+    dirtyQuery, dirtyWork, nextRetry = true, true, nil
 end
 
-local function isModelReady(spec)
-    local files = spec.files
-    for i = 1, spec.fileCount do
-        if not readyFiles[files[i]] then return false end
+local function retryLater(deadline)
+    if not nextRetry or deadline < nextRetry then nextRetry = deadline end
+end
+
+local function downloadFailed(path, now)
+    downloadRetryAt[path] = now + RETRY_MS
+    retryLater(downloadRetryAt[path])
+    if not downloadWarned[path] then
+        outputDebugString(("[Loot Bay] Falha ao baixar %s."):format(path), 2)
+        downloadWarned[path] = true
+    end
+end
+
+-- downloadFile also validates cached files. Only the completion event marks
+-- them ready. Reserve the slot before requesting, even for immediate callbacks.
+local requestsLeft
+local function queueFileDownload(path, now)
+    if readyFiles[path] or downloading[path] then return true end
+    if downloadRetryAt[path] and now < downloadRetryAt[path] then
+        retryLater(downloadRetryAt[path])
+        return true
+    end
+    if inflight >= MAX_INFLIGHT then return false end
+    if requestsLeft <= 0 then
+        dirtyWork = true
+        return false
+    end
+    requestsLeft = requestsLeft - 1
+    downloading[path] = true
+    inflight = inflight + 1
+    if not downloadFile(path) and downloading[path] then
+        downloading[path] = nil
+        inflight = inflight - 1
+        downloadFailed(path, now)
     end
     return true
 end
 
-local function queueFileDownload(path, now, maxNet)
-    if readyFiles[path] or downloading[path] then return true, false end
-    if downloadRetryAt[path] and now < downloadRetryAt[path] then return true, false end
-    local isCached = fileExists(path)
-    if isCached then
-        if inflightCached >= MAX_INFLIGHT_CACHED then return false, false end
-        downloading[path] = "cached"
-        inflightCached = inflightCached + 1
-    else
-        if inflightNet >= maxNet then return false, false end
-        downloading[path] = "net"
-        inflightNet = inflightNet + 1
-    end
-    if downloadFile(path) then
-        return true, true
-    end
-    local kind = downloading[path]
-    if kind then
-        downloading[path] = nil
-        if kind == "cached" then
-            inflightCached = max(0, inflightCached - 1)
-        else
-            inflightNet = max(0, inflightNet - 1)
-        end
-    end
-    downloadRetryAt[path] = now + RETRY_MS
-    if not downloadWarned[path] then
-        outputDebugString(("[Loot Bay] Falha ao solicitar download de %s."):format(path), 2)
-        downloadWarned[path] = true
-    end
-    return true, false
-end
-
-local function queueDownloads(spec, now, maxNet)
-    local files = spec.files
-    local queuedAny = false
+local function queueDownloads(spec, now)
     for i = 1, spec.fileCount do
-        local ok, q = queueFileDownload(files[i], now, maxNet)
-        if q then queuedAny = true end
-        if not ok then return false, queuedAny end
+        if not queueFileDownload(spec.files[i], now) then return false end
     end
-    return true, queuedAny
+    return true
 end
 
 local function sortByPriority(a, b)
@@ -716,7 +786,7 @@ end
 local function collectNearby(px, py, pz, qx, qy, camFX, camFY, radiusScale)
     queryStamp = queryStamp + 1
     local stamp = queryStamp
-    local searchR = max(95, 250 * radiusScale)
+    local searchR = max(SAFETY_COLLISION_DIST, 163 * radiusScale)
     local minX = (px < qx and px or qx) - searchR
     local maxX = (px > qx and px or qx) + searchR
     local minY = (py < qy and py or qy) - searchR
@@ -741,51 +811,49 @@ local function collectNearby(px, py, pz, qx, qy, camFX, camFY, radiusScale)
                     if p.lastStamp ~= stamp then
                         p.lastStamp = stamp
                         local spec = p.spec
-                        local isLoaded = loadedPlacements[p] ~= nil
-                        local dx, dy, dz = p.x - px, p.y - py, p.z - pz
-                        local centerDist = sqrt(dx * dx + dy * dy + dz * dz)
-                        local surfDist = max(0, centerDist - spec.radius)
+                        local loaded = loadedPlacements[p]
+                        local threshold = (loaded and spec.keepR or spec.loadR) * radiusScale
+                        if spec.solid then threshold = max(threshold, SAFETY_COLLISION_DIST) end
 
-                        -- Conservative PVS check (never cull within safety bubble!)
-                        if pvsBlocked and surfDist > SAFETY_COLLISION_DIST and pvsBlocked[p.cellKey] then
-                            culled = culled + 1
-                        else
-                            local qdx, qdy = p.x - qx, p.y - qy
-                            local qSurf = max(0, sqrt(qdx * qdx + qdy * qdy + dz * dz) - spec.radius)
-                            local effDist = qSurf < surfDist and qSurf or surfDist
-
-                            local threshold = (isLoaded and spec.keepR or spec.loadR) * radiusScale
-                            if spec.solid and threshold < 85 then threshold = 85 end
-
-                            -- Behind-camera occlusion/frustum tightening outside safety collision bubble
-                            local dot = 0.0
-                            if centerDist > 8 then
-                                local invLen = 1 / sqrt(dx * dx + dy * dy + 1e-4)
-                                dot = (dx * camFX + dy * camFY) * invLen
-                                if dot < -0.35 and surfDist > SAFETY_COLLISION_DIST then
-                                    threshold = min(threshold, max(SAFETY_COLLISION_DIST + 20, threshold * 0.65))
+                        -- Clip against the combined mesh/COL box before any roots or sorting.
+                        local dz = max(0, p.minZ - pz, pz - p.maxZ)
+                        local dx, dy = max(0, p.minX - px, px - p.maxX), max(0, p.minY - py, py - p.maxY)
+                        local distSq = dx*dx + dy*dy + dz*dz
+                        local aheadSq = distSq
+                        if px ~= qx or py ~= qy then
+                            local ax, ay = max(0, p.minX - qx, qx - p.maxX), max(0, p.minY - qy, qy - p.maxY)
+                            aheadSq = ax*ax + ay*ay + dz*dz
+                        end
+                        local bestSq = min(distSq, aheadSq)
+                        if bestSq <= threshold * threshold then
+                            local near = bestSq <= SAFETY_COLLISION_DIST * SAFETY_COLLISION_DIST
+                            if not near and pvsBlocked and pvsBlocked[p.cellKey] then
+                                culled = culled + 1
+                            else
+                                local vx, vy = p.x - px, p.y - py
+                                local center = sqrt(vx*vx + vy*vy + 0.001)
+                                local dot = (vx*camFX + vy*camFY) / center
+                                if not near and dot < -0.35 then
+                                    threshold = max(SAFETY_COLLISION_DIST, threshold * 0.72)
                                 end
-                            end
-
-                            if effDist <= threshold then
-                                local prio = effDist + centerDist * 0.001
-                                if spec.solid and surfDist < 55 then
-                                    prio = prio - 130
+                                if bestSq <= threshold * threshold then
+                                    local dist = sqrt(distSq)
+                                    local urgent = spec.solid and dist <= 32
+                                    local priority = sqrt(bestSq) + dist * 0.20 + center * 0.025
+                                    if visit.waiting and spec.name == SPAWN_FLOOR then
+                                        priority = -1000
+                                    elseif urgent then
+                                        priority = -200 + dist + center * 0.02
+                                    elseif spec.solid and near then
+                                        priority = priority - 70
+                                    else
+                                        priority = priority - dot * 16 - min(14, spec.radius * 0.18)
+                                    end
+                                    p.urgent = urgent
+                                    p.priority = priority - (loaded and 10 or 0)
+                                    count = count + 1
+                                    nearby[count] = p
                                 end
-                                if spec.radius >= 55 then
-                                    prio = prio - 22
-                                end
-                                if dot > 0.25 then
-                                    prio = prio - 34 * dot
-                                elseif dot < -0.25 and surfDist > 35 then
-                                    prio = prio + 32
-                                end
-                                if isLoaded then
-                                    prio = prio - 14
-                                end
-                                p.priority = prio
-                                count = count + 1
-                                nearby[count] = p
                             end
                         end
                     end
@@ -804,48 +872,60 @@ local function collectNearby(px, py, pz, qx, qy, camFX, camFY, radiusScale)
     end
 end
 
--- Stream & switch Sector HLODs (distant full-island skyline, auto-hidden when close sector loads!)
-local function updateHLODs(px, py, pz, now, tickStart, cpuBudget, maxNet)
-    if #hlods == 0 or (visit and visit.waiting) then return end
-    local loadedThisTick = 0
+local function selectPlacements(maxModels)
+    for p in pairs(wanted) do wanted[p] = nil end
+    selectedCount = min(nearbyCount, maxModels)
+    -- Keep every immediate collision even at the expense of the cosmetic cap.
+    while selectedCount < nearbyCount and nearby[selectedCount + 1].urgent do
+        selectedCount = selectedCount + 1
+    end
+    for i = 1, selectedCount do wanted[nearby[i]] = true end
+    modelLimit = max(selectedCount, maxModels)
+end
+
+-- Use the nearby detailed buildings to decide when the silhouette can go.
+-- Distant buildings intentionally outside the quality profile must not keep
+-- a low-detail mesh superimposed on a fully loaded street.
+local function updateHLODs(px, py, tickStart, cpuBudget)
+    local changes = 0
     for i = 1, #hlods do
         local h = hlods[i]
         local dx, dy = h.x - px, h.y - py
-        local dist = sqrt(dx * dx + dy * dy)
-        local surfDist = max(0, dist - h.radius)
-
-        -- Decide if this Sector HLOD should be visible:
-        -- Visible up to HLOD_MAX_DIST, hidden once player is close AND >= 72% of its major buildings are loaded!
-        local wantHLOD = surfDist <= HLOD_MAX_DIST
-        if wantHLOD and surfDist < HLOD_HIDE_DIST and h.majorCount > 0 then
-            local loadedMajor = 0
-            local members = h.majorMembers
+        local surfDist = sqrt(dx * dx + dy * dy) - h.radius
+        local active = loadedHLODs[h] ~= nil
+        local want = surfDist <= HLOD_MAX_DIST + (active and 35 or 0)
+        if want and surfDist < HLOD_HIDE_DIST and h.majorCount > 0 then
+            local loaded, target = 0, 0
             for j = 1, h.majorCount do
-                if loadedPlacements[members[j]] then
-                    loadedMajor = loadedMajor + 1
+                local member = h.majorMembers[j]
+                if wanted[member] then
+                    target = target + 1
+                    if loadedPlacements[member] then loaded = loaded + 1 end
                 end
             end
-            if (loadedMajor / h.majorCount) >= HLOD_COVERAGE_HIDE then
-                wantHLOD = false
+            if target >= max(1, ceil(h.majorCount * 0.35))
+                and loaded >= target * (active and HLOD_COVERAGE_HIDE or 0.55) then
+                want = false
             end
         end
-
-        local active = loadedHLODs[h] ~= nil
-        if wantHLOD and not active then
-            if readyFiles[h.dffPath] then
-                if loadedThisTick < HLOD_MAX_PER_TICK and (getTickCount() - tickStart < cpuBudget + 2) then
-                    if loadHLOD(h) then
-                        loadedThisTick = loadedThisTick + 1
-                    end
-                else
-                    dirtyWork = true
-                end
+        if want ~= active then
+            if want and not readyFiles[h.dffPath] then
+                queueFileDownload(h.dffPath, tickStart)
+            elseif retryAt[h] and tickStart < retryAt[h] then
+                retryLater(retryAt[h])
+            elseif changes >= HLOD_MAX_PER_TICK or getTickCount() - tickStart >= cpuBudget then
+                dirtyWork = true
             else
-                queueFileDownload(h.dffPath, now, maxNet)
-                pendingDownloads = true
+                if active then
+                    unloadHLOD(h)
+                elseif not loadHLOD(h) then
+                    retryAt[h] = tickStart + RETRY_MS
+                    retryLater(retryAt[h])
+                else
+                    retryAt[h] = nil
+                end
+                changes = changes + 1
             end
-        elseif not wantHLOD and active then
-            unloadHLOD(h)
         end
     end
 end
@@ -859,7 +939,7 @@ local function confirmGround()
     )
     if hit and objects[object] and abs(ground - z) < 0.5 then
         visit.waiting = false
-        dirtyWork = true
+        dirtyQuery = true
         updateRenderHooks()
         triggerServerEvent("customMap:groundReady", resourceRoot)
     end
@@ -869,6 +949,7 @@ local function stream()
     if not visit then return end
     if getElementDimension(localPlayer) ~= visit.dimension then
         if visit.active then
+            disableNoclip(true)
             visit = nil
             updateRenderHooks()
             clear()
@@ -882,6 +963,10 @@ local function stream()
 
     local px, py, pz = getElementPosition(localPlayer)
     local localZ = pz - visit.offset
+    if visit.waiting then
+        -- The entry event can reach the client before the position sync.
+        px, py, localZ = visit.x, visit.y, visit.ground - visit.offset + 1.2
+    end
 
     local cx, cy, _, lx, ly = getCameraMatrix()
     local camFX, camFY = 0, 1
@@ -896,7 +981,7 @@ local function stream()
     local mover = getPedOccupiedVehicle(localPlayer) or localPlayer
     local vx, vy = getElementVelocity(mover)
     local lookX, lookY = 0, 0
-    if vx and vy then
+    if vx and vy and not visit.waiting then
         local vmag = sqrt(vx * vx + vy * vy)
         if vmag > 0.08 then
             local lead = min(70, vmag * 45)
@@ -909,35 +994,37 @@ local function stream()
     local mdx, mdy, mdz = qx - lastQX, qy - lastQY, localZ - lastQZ
     local movedSq = mdx * mdx + mdy * mdy + mdz * mdz
     local camDot = camFX * lastCamFX + camFY * lastCamFY
-    local needRescan = visit.waiting or movedSq >= MOVE_DIRTY_SQ or camDot < CAM_DIRTY_DOT
-
-    if not needRescan and not dirtyWork and not pendingDownloads then
+    local dx, dy = px - lastPX, py - lastPY
+    local scan = dirtyQuery or movedSq >= MOVE_DIRTY_SQ or dx*dx + dy*dy >= MOVE_DIRTY_SQ
+        or camDot < CAM_DIRTY_DOT
+    local tickStart = getTickCount()
+    if nextRetry and tickStart >= nextRetry then
+        dirtyWork, nextRetry = true, nil
+    end
+    if not scan and not dirtyWork and #lodQueue == 0 then
+        if visit.waiting and loadedModels[modelSpecs[SPAWN_FLOOR]] then confirmGround() end
         return
     end
 
-    local tickStart = getTickCount()
-    local radiusScale, lodScale, maxModels, steadyLoads, steadyCpuMs = getActiveSettings()
-    applyAdaptiveLOD(lodScale)
-
-    if needRescan or dirtyWork then
+    local radiusScale, _, maxModels, steadyLoads, steadyCpuMs = getActiveSettings()
+    local budget = visit.waiting and 3 or steadyLoads
+    local cpuBudget = visit.waiting and 6 or steadyCpuMs
+    dirtyWork, requestsLeft = false, REQUESTS_PER_TICK
+    if scan then
+        dirtyQuery = false
+        lastPX, lastPY = px, py
         lastQX, lastQY, lastQZ = qx, qy, localZ
         lastCamFX, lastCamFY = camFX, camFY
         collectNearby(px, py, localZ, qx, qy, camFX, camFY, radiusScale)
+        selectPlacements(maxModels)
     end
 
-    for k in pairs(wanted) do wanted[k] = nil end
-    local limit = min(nearbyCount, maxModels)
-    for i = 1, limit do
-        wanted[nearby[i]] = true
-    end
-
-    -- Time-sliced unloading (recycles objects into Object Pool!)
+    -- Release a bounded number of slots. Leave time for incoming geometry.
     local unloaded = 0
-    local moreToUnload = false
     for p in pairs(loadedPlacements) do
         if not wanted[p] then
-            if not visit.waiting and unloaded >= UNLOAD_PER_TICK then
-                moreToUnload = true
+            if unloaded >= UNLOAD_PER_TICK or (unloaded > 0 and getTickCount() - tickStart >= cpuBudget / 2) then
+                dirtyWork = true
                 break
             end
             unloadPlacement(p)
@@ -945,86 +1032,76 @@ local function stream()
         end
     end
 
-    -- Time-sliced loading & texture/model streaming
-    local budget = visit.waiting and INITIAL_LOAD_PER_TICK or steadyLoads
-    local cpuBudget = visit.waiting and INITIAL_MAX_TICK_CPU_MS or steadyCpuMs
-    local maxNet = visit.waiting and INITIAL_MAX_INFLIGHT_NET or MAX_INFLIGHT_NET
-    local now, attempts = tickStart, 0
-    local canQueueNet = true
-    local canLoad = (loadedPlacementCount < maxModels) and (getTickCount() - tickStart < cpuBudget)
-    local moreToLoad = false
-    local anyNotReady = false
-
-    for i = 1, limit do
+    local canQueue, attempts = true, 0
+    for i = 1, selectedCount do
         local p = nearby[i]
         if not loadedPlacements[p] then
             local spec = p.spec
-            if isModelReady(spec) then
-                if canLoad and attempts < budget and (not retryAt[spec] or now >= retryAt[spec]) then
-                    local ok, step = loadPlacement(p)
-                    attempts = attempts + 1
-                    if ok then
-                        retryAt[spec], warned[spec] = nil, nil
-                    else
-                        retryAt[spec] = now + RETRY_MS
-                        if not warned[spec] then
-                            outputDebugString(("[Loot Bay] Falha ao carregar %s (%s)."):format(spec.name, tostring(step)), 2)
-                            warned[spec] = true
-                        end
-                    end
-                    if loadedPlacementCount >= maxModels or getTickCount() - tickStart >= cpuBudget then
-                        canLoad = false
-                    end
-                else
-                    moreToLoad = true
-                end
+            if spec.missing > 0 then
+                if canQueue then canQueue = queueDownloads(spec, tickStart) end
+            elseif retryAt[spec] and tickStart < retryAt[spec] then
+                retryLater(retryAt[spec])
+            elseif attempts >= budget or loadedPlacementCount >= modelLimit
+                or (getTickCount() - tickStart >= cpuBudget and not (p.urgent and attempts == 0)) then
+                dirtyWork = true
+                if not canQueue then break end
             else
-                anyNotReady = true
-                if canQueueNet then
-                    local okQ = queueDownloads(spec, now, maxNet)
-                    if not okQ then canQueueNet = false end
+                local ok, step = loadPlacement(p)
+                attempts = attempts + 1
+                if ok then
+                    retryAt[spec], warned[spec] = nil, nil
+                else
+                    retryAt[spec] = tickStart + RETRY_MS
+                    retryLater(retryAt[spec])
+                    if not warned[spec] then
+                        outputDebugString(("[Loot Bay] Falha ao carregar %s (%s)."):format(spec.name, tostring(step)), 2)
+                        warned[spec] = true
+                    end
                 end
             end
         end
-        if (not canLoad or attempts >= budget) and not canQueueNet and anyNotReady and moreToLoad then
-            break
-        end
     end
 
-    dirtyWork = moreToUnload or moreToLoad
-    pendingDownloads = anyNotReady
-    updateHLODs(px, py, localZ, now, tickStart, cpuBudget, maxNet)
-    confirmGround()
+    if visit.waiting then
+        if loadedModels[modelSpecs[SPAWN_FLOOR]] then confirmGround() end
+    else
+        updateHLODs(px, py, tickStart, cpuBudget)
+    end
+    flushLOD(tickStart, cpuBudget)
+    lastStreamMs = getTickCount() - tickStart
+    peakStreamMs = max(peakStreamMs, lastStreamMs)
 end
 
-addEventHandler("onClientFileDownloadComplete", resourceRoot, function(fileName, success)
-    local kind = downloading[fileName]
-    if kind then
-        downloading[fileName] = nil
-        if kind == "cached" then
-            inflightCached = max(0, inflightCached - 1)
-        else
-            inflightNet = max(0, inflightNet - 1)
-        end
-    end
+addEventHandler("onClientFileDownloadComplete", resourceRoot, function(path, success)
+    if not downloading[path] then return end
+    downloading[path] = nil
+    inflight = inflight - 1
+    dirtyWork = true
     if success then
-        readyFiles[fileName] = true
-        downloadRetryAt[fileName] = nil
-        downloadWarned[fileName] = nil
-        dirtyWork = true
-    else
-        downloadRetryAt[fileName] = getTickCount() + RETRY_MS
-        if not downloadWarned[fileName] then
-            outputDebugString(("[Loot Bay] Falha ao baixar %s."):format(fileName), 2)
-            downloadWarned[fileName] = true
+        readyFiles[path] = true
+        downloadRetryAt[path], downloadWarned[path] = nil, nil
+        local list = dependents[path]
+        if list then
+            for i = 1, #list do
+                list[i].missing = list[i].missing - 1
+            end
+            dependents[path] = nil
         end
-        pendingDownloads = true
+    else
+        downloadFailed(path, getTickCount())
     end
 end)
 
 addEvent("customMap:enter", true)
 addEventHandler("customMap:enter", resourceRoot, function(dimension, offset, x, y, ground)
-    clear()
+    disableNoclip(false)
+    if visit and visit.dimension == dimension and visit.offset == offset then
+        -- A repeat /tp only changes the target. Retain shared models and the file cache.
+        dirtyQuery = true
+    else
+        clear()
+    end
+    lastAutoAdjust = getTickCount()
     visit = {dimension = dimension, offset = offset, x = x, y = y, ground = ground, waiting = true}
     updateRenderHooks()
     stream()
@@ -1032,6 +1109,7 @@ end)
 
 addEvent("customMap:leave", true)
 addEventHandler("customMap:leave", resourceRoot, function()
+    disableNoclip(false)
     visit = nil
     updateRenderHooks()
     clear()
@@ -1043,15 +1121,14 @@ addCommandHandler("lootbayperf", function(_, mode)
     if m == "auto" or PRESETS[m] then
         perfMode = m
         if m == "auto" then
-            autoScale = 1.0
+            autoScale = 0.92
             autoLodScale = 1.0
-            autoMaxModels = 200
+            autoMaxModels = 140
             applyAdaptiveLOD(1.0)
         else
             applyAdaptiveLOD(PRESETS[m].lodScale)
         end
-        dirtyWork = true
-        lastQX = 1e9
+        dirtyQuery = true
         updateRenderHooks()
     end
 end, false, false)
@@ -1143,7 +1220,7 @@ local function onNoclipPreRender(dt)
     setElementVelocity(target, 0, 0, 0)
 end
 
-local function disableNoclip(syncServer)
+disableNoclip = function(syncServer)
     if not noclipEnabled then return end
     noclipEnabled = false
     removeEventHandler("onClientPreRender", root, onNoclipPreRender)
@@ -1164,6 +1241,7 @@ local function disableNoclip(syncServer)
 end
 
 local function toggleNoclip()
+    if visit and visit.waiting then return end
     if noclipEnabled then
         disableNoclip(true)
     else

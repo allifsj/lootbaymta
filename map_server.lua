@@ -15,6 +15,7 @@ local DIMENSION = resolveDimension()
 
 local visits = {}
 local readyClients = {}
+local queuedEntries = {}
 local returnOnSpawn = {}
 local noclipStates = {}
 local water
@@ -23,7 +24,7 @@ local function clearVisit(player)
     local previous = visits[player]
     if not previous then return nil end
     visits[player] = nil
-    if isTimer(previous.timer) then killTimer(previous.timer) end
+    if previous.timer and isTimer(previous.timer) then killTimer(previous.timer) end
     return previous
 end
 
@@ -75,6 +76,7 @@ end
 local function leave(player, teleportBack)
     local previous = clearVisit(player)
     if not previous or not isElement(player) then return false end
+    restoreNoclip(player)
     if teleportBack ~= false then
         local vehicle = getPedOccupiedVehicle(player)
         if vehicle then removePedFromVehicle(player) end
@@ -102,11 +104,6 @@ addEventHandler("onResourceStart", resourceRoot, function()
     end
 end)
 
-addEvent("customMap:clientReady", true)
-addEventHandler("customMap:clientReady", resourceRoot, function()
-    if client and source == resourceRoot then readyClients[client] = true end
-end)
-
 addEvent("customMap:leftDimension", true)
 addEventHandler("customMap:leftDimension", resourceRoot, function()
     if not client or source ~= resourceRoot then return end
@@ -118,11 +115,18 @@ end)
 addEvent("customMap:setNoclip", true)
 addEventHandler("customMap:setNoclip", resourceRoot, function(enabled)
     if not client or source ~= resourceRoot then return end
+    if enabled and visits[client] and visits[client].pending then return end
     applyNoclip(client, enabled == true)
 end)
 
 local function enterMap(player)
     if not isElement(player) then return end
+    -- A command can arrive while the client is still loading the Lua scripts.
+    if not readyClients[player] then
+        queuedEntries[player] = true
+        return
+    end
+    restoreNoclip(player)
     local existing = visits[player]
     local previous
     if existing then
@@ -151,9 +155,7 @@ local function enterMap(player)
         setElementDimension(player, DIMENSION)
         setElementPosition(player, GROUND_X, GROUND_Y, Z_OFFSET + GROUND_Z + 1.2)
     end
-    if not noclipStates[player] then
-        setElementFrozen(player, true)
-    end
+    setElementFrozen(player, true)
     setElementVelocity(player, 0, 0, 0)
     triggerClientEvent(player, "customMap:enter", resourceRoot, DIMENSION, Z_OFFSET,
         GROUND_X, GROUND_Y, GROUND_Z + Z_OFFSET)
@@ -163,10 +165,22 @@ local function enterMap(player)
             leave(player, false)
             return
         end
-        previous.pending = false
-        setElementFrozen(player, previous.frozen)
+        -- A slow download or broken collision must never release the player into empty space.
+        previous.timer = nil
+        leave(player, true)
+        outputChatBox("[Loot Bay] O piso não carregou a tempo. Você voltou ao ponto de origem.", player, 255, 205, 120)
     end, SPAWN_WAIT, 1)
 end
+
+addEvent("customMap:clientReady", true)
+addEventHandler("customMap:clientReady", resourceRoot, function()
+    if not client or source ~= resourceRoot then return end
+    readyClients[client] = true
+    if queuedEntries[client] then
+        queuedEntries[client] = nil
+        enterMap(client)
+    end
+end)
 
 addCommandHandler("lootbay", enterMap, false, false)
 addCommandHandler("tp", enterMap, false, false)
@@ -183,6 +197,7 @@ end)
 
 addCommandHandler("sairlootbay", function(player)
     if not isElement(player) then return end
+    queuedEntries[player] = nil
     if not visits[player] then return end
     if getElementDimension(player) ~= DIMENSION then
         leave(player, false)
@@ -232,7 +247,7 @@ end)
 addEventHandler("onPlayerQuit", root, function()
     restoreNoclip(source)
     clearVisit(source)
-    readyClients[source], returnOnSpawn[source] = nil, nil
+    readyClients[source], returnOnSpawn[source], queuedEntries[source] = nil, nil, nil
 end)
 
 addEventHandler("onResourceStop", resourceRoot, function()

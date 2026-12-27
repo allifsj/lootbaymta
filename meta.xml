@@ -1,11 +1,12 @@
 <?xml version='1.0' encoding='utf-8'?>
 <meta>
-  <info name="Loot Bay" description="Mapa customizado refinado (v4.1 — Zero Sobreposições, Sem LODs Duplicados, Texturas Fiéis ao Blender, HLOD, PVS)" type="script" version="4.1.0" />
+  <info name="Loot Bay" description="Rob Run — Loot Bay com streaming adaptativo, mipmaps e colisões agrupadas" type="script" version="4.3.0" />
   <min_mta_version server="1.6.0" client="1.6.0" />
   <settings>
     <setting name="*dimension" value="7300" friendlyname="Dimensão" accept="1-65535" desc="Dimensão reservada para o mapa" />
   </settings>
   <script src="map_data.lua" type="client" />
+  <script src="map_bounds.lua" type="client" />
   <script src="map_client.lua" type="client" />
   <script src="map_server.lua" type="server" />
   <file src="textures/tex00001.tx" download="false" />
@@ -1030,6 +1031,7 @@
   <file src="textures/tex01044.tx" download="false" />
   <file src="textures/tex01045.tx" download="false" />
   <file src="textures/tex01046.tx" download="false" />
+  <file src="textures/tex01047.tx" download="false" />
   <file src="textures/tex01048.tx" download="false" />
   <file src="textures/tex01049.tx" download="false" />
   <file src="textures/tex01050.tx" download="false" />
@@ -1065,7 +1067,6 @@
   <file src="textures/tex01084.tx" download="false" />
   <file src="textures/tex01085.tx" download="false" />
   <file src="textures/tex01086.tx" download="false" />
-  <file src="textures/tex01087.tx" download="false" />
   <file src="textures/tex01088.tx" download="false" />
   <file src="textures/tex01089.tx" download="false" />
   <file src="textures/tex01090.tx" download="false" />
@@ -1258,6 +1259,7 @@
   <file src="textures/tex01281.tx" download="false" />
   <file src="textures/tex01282.tx" download="false" />
   <file src="textures/tex01283.tx" download="false" />
+  <file src="textures/tex01284.tx" download="false" />
   <file src="textures/tex01285.tx" download="false" />
   <file src="textures/tex01286.tx" download="false" />
   <file src="textures/tex01287.tx" download="false" />

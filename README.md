@@ -64,6 +64,4 @@ python tools/test_streaming.py . --cold --interrupt --recycle-ids
 python -c "from lupa.lua51 import LuaRuntime; LuaRuntime().execute(open('tools/test_visits.lua','rb').read())"
 ```
 
-O teste com `--faults` simula uma falha de download do piso e uma recusa de TXD compartilhado. O aviso de download nessa execução é esperado. Para comparar duas pastas, passe ambas após `tools/test_streaming.py`.
 
-Após uma nova exportação compatível, `python tools/prepare_map.py --write` regenera `map_bounds.lua` e `map_texture_batches.lua` e altera os COL3 grandes ainda sem grupos. Execute em uma cópia. O script espera os modelos estáticos sem rotação desta exportação. Se mudar o ponto de entrada ou o piso, revise `SPAWN_FLOOR` em `map_client.lua` e as coordenadas em `map_server.lua` e nos testes. Para testar a reordenação de DFFs em outra pasta, use `python tools/optimize_dff.py . destino_novo`.

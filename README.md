@@ -49,19 +49,5 @@ A simulação em Lua 5.1 verificou todos os arquivos, modelos, materiais, posiç
 
 O teste registra chamadas feitas pelo recurso. O motor ainda decide o que renderizar a cada quadro. A simulação não mede FPS reais, tempo de download, uso total de RAM ou VRAM. O ZIP também foi verificado com inicialização e reinicialização em um servidor MTA 1.6 local.
 
-### Ferramentas do repositório
-
-Use Python 3.12 com `numpy` e `lupa` na raiz do projeto. O otimizador opcional de DFF também usa `meshoptimizer`.
-
-```powershell
-python tools/prepare_map.py
-python tools/bench_col.py --side 2
-python tools/test_streaming.py . --cold
-python tools/test_streaming.py . --cold --mode baixo --speed 50 --latency 8 --recycle-ids
-python tools/test_streaming.py . --cold --faults --recycle-ids
-python tools/test_streaming.py . --legacy
-python tools/test_streaming.py . --cold --interrupt --recycle-ids
-python -c "from lupa.lua51 import LuaRuntime; LuaRuntime().execute(open('tools/test_visits.lua','rb').read())"
-```
 
 

@@ -1,12 +1,13 @@
 <?xml version='1.0' encoding='utf-8'?>
 <meta>
-  <info name="Loot Bay" description="Rob Run — Loot Bay com streaming adaptativo, mipmaps e colisões agrupadas" type="script" version="4.3.0" />
+  <info name="Loot Bay" description="Rob Run — Loot Bay com pré-carregamento integral, LOD adaptativo e colisões agrupadas" type="script" version="4.4.0" />
   <min_mta_version server="1.6.0" client="1.6.0" />
   <settings>
     <setting name="*dimension" value="7300" friendlyname="Dimensão" accept="1-65535" desc="Dimensão reservada para o mapa" />
   </settings>
   <script src="map_data.lua" type="client" />
   <script src="map_bounds.lua" type="client" />
+  <script src="map_texture_batches.lua" type="client" />
   <script src="map_client.lua" type="client" />
   <script src="map_server.lua" type="server" />
   <file src="textures/tex00001.tx" download="false" />

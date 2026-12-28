@@ -18,11 +18,15 @@ local clock, frame, allocated, dffs, nextID, dir, speed = 0, 0, {}, {}, 21000, 0
 local liveTXD, peakTXD, requested, peakReq, groundms, groundFiles, groundBytes = 0,0,0,0,nil,nil,nil
 local stats, issues, reqCount, reqBytes, totalRead = {}, {}, 0,0,0
 local function inc(k) stats[k]=(stats[k] or 0)+1 end
-local bindings, cols, handles={},{},0
+local bindings, cols, handles, pins, dffElements={},{},0,{},{}
+local groundOps, confirmed = {}, {}
 local recycled, failedDownload, failedImport = {}, false, false
 local origSort=table.sort
 function table.sort(t,cmp) inc('sorts') return origSort(t,cmp) end
 function guiGetScreenSize() return 1920,1080 end
+function tocolor() return 0 end
+function dxDrawRectangle() return true end
+function dxDrawText(t) assert(type(t)=='string'); return true end
 function getFPSLimit() return 60 end
 function getTickCount() return clock end
 function getCameraMatrix() return localPlayer.x,localPlayer.y,localPlayer.z+2,localPlayer.x+dir,localPlayer.y+(dir==0 and 1 or 0),localPlayer.z+2,0,70 end
@@ -35,6 +39,7 @@ function getElementModel(e) return e.id end
 function getOcclusionsEnabled() return true end
 function setOcclusionsEnabled() return true end
 function setElementDimension(e,d) e.dim=d return true end
+function setElementAlpha(e,a) e.alpha=a return true end
 function setElementPosition(e,x,y,z) e.x,e.y,e.z=x,y,z return true end
 function setElementRotation() return true end
 function setElementFrozen() return true end
@@ -52,12 +57,93 @@ function emit(k,...) for f in pairs(events[k] or {}) do f(...) end end
 function cmd(k,v) commands[k](k,v) end
 function outputDebugString(s) issues[#issues+1]=s end
 function outputChatBox(s) end
-function triggerServerEvent(k)
+local function verifyBindings(name,id)
+    if solids[name] then
+        local col=cols[id]
+        assert(col and elements[col] and col.path=='models/'..name..'.col', name..' has no matching COL')
+    end
+    for _,tid in ipairs(required[name] or {}) do
+        local txd=bindings[id] and bindings[id][tid]
+        assert(txd and elements[txd],name..' missing txd '..tid)
+    end
+end
+local function verifyResident()
+    local done,models,collisions,hd,low,pinned=0,0,0,0,0,0
+    assert(requested==0 and handles==0,'Pending download or open file at groundReady')
+    for path in pairs(sizes) do
+        assert(known[path], 'Not confirmed: '..path)
+        done=done+1
+    end
+    local seen, placed={},{}
+    for id in pairs(allocated) do
+        local name=assert(dffs[id], 'Unassigned model')
+        assert(not seen[name] and tricounts[name] and elements[dffElements[id]], 'Invalid DFF: '..name)
+        seen[name]=true
+        verifyBindings(name,id)
+        if solids[name] then collisions=collisions+1 end
+        if streamingAPI then
+            assert(pins[id], 'Missing native reference: '..name)
+            pinned=pinned+1
+        end
+        models=models+1
+    end
+    for name in pairs(tricounts) do assert(seen[name], 'Missing model: '..name) end
+    for e in pairs(elements) do
+        if e.kind=='object' then
+            local name=assert(dffs[e.id], 'Missing object model')
+            local expected=assert(locations[name],name)
+            local found
+            placed[name]=placed[name] or {}
+            for i,p in ipairs(expected) do
+                if not placed[name][i] and e.x==p[1] and e.y==p[2] and e.z==p[3]+1100 then
+                    placed[name][i]=true
+                    found=true
+                    break
+                end
+            end
+            assert(found, 'Invalid or duplicate placement: '..name)
+            assert((not not e.solid)==(not not solids[name]), 'Incorrect collision: '..name)
+            if name:match('^hlod_') then
+                assert(e.low, 'Not low LOD: '..name)
+                low=low+1
+            else
+                assert(not e.low and e.dim==7300, 'HD object unavailable: '..name)
+                hd=hd+1
+            end
+        end
+    end
+    for name,ps in pairs(locations) do
+        for i=1,#ps do assert(placed[name] and placed[name][i], 'Missing placement: '..name) end
+    end
+    return {files=done,models=models,collisions=collisions,hd=hd,hlod=low,pinned=pinned}
+end
+function triggerServerEvent(k,_,serial,value)
     if k=='customMap:groundReady' then
+        assert(not groundms,'Duplicate groundReady')
+        if preload then
+            assert(serial==1, 'Incorrect visit serial')
+            confirmed=verifyResident()
+            for name,n in pairs(stats) do groundOps[name]=n end
+        end
         groundms,groundFiles,groundBytes=clock,reqCount,reqBytes
+    elseif k=='customMap:loadingProgress' then
+        assert(serial==1 and type(value)=='number' and value>0)
+        inc('progress')
+    elseif k=='customMap:loadFailed' then
+        error('Load failed: '..tostring(value))
     end
     return true
 end
+function groundConfirmed() return groundms~=nil end
+function verifyJourney()
+    for _,op in ipairs({'open','read','download','exists','dff','txd','col','imports','create',
+                         'setModel','alloc','free','destroy','pin','unpin','replace'}) do
+        assert((stats[op] or 0)==(groundOps[op] or 0), 'Unexpected '..op..' after groundReady')
+    end
+    verifyResident()
+    return confirmed
+end
+function cleanupDone() return next(allocated)==nil and next(pins)==nil end
 function setTimer(f,ms,n,...)
     local t={f=f,due=clock+ms,interval=ms,reps=n,args={...}}
     timers[t]=true
@@ -113,6 +199,7 @@ function engineRequestModel()
 end
 function engineFreeModel(id)
     assert(allocated[id])
+    assert(not pins[id], 'Model released while pinned')
     for obj in pairs(elements) do
         if obj.kind=='object' and obj.id==id then
             obj.id=1337
@@ -122,9 +209,23 @@ function engineFreeModel(id)
     bindings[id], cols[id]=nil,nil
     allocated[id]=nil
     if reuseIDs then recycled[#recycled+1]=id end
-    dffs[id]=nil
+    dffs[id], dffElements[id]=nil,nil
     inc('free')
     return true
+end
+if streamingAPI then
+    function engineStreamingRequestModel(id,addRef,blocking)
+        assert(allocated[id] and addRef and blocking and not pins[id])
+        pins[id]=true
+        inc('pin')
+        return true
+    end
+    function engineStreamingReleaseModel(id,removeRef)
+        assert(allocated[id] and removeRef and pins[id])
+        pins[id]=nil
+        inc('unpin')
+        return true
+    end
 end
 function engineSetModelLODDistance(id,d) assert(allocated[id]); inc('lod'); return true end
 function engineLoadCOL(p)
@@ -142,12 +243,9 @@ function engineLoadDFF(p)
 end
 function engineReplaceModel(e,id)
     assert(elements[e] and allocated[id])
-    if solids[e.name] then assert(cols[id] and elements[cols[id]],e.name..' has no COL') end
-    for _,tid in ipairs(required[e.name] or {}) do
-        local entry=bindings[id] and bindings[id][tid]
-        assert(entry and elements[entry],e.name..' missing txd '..tid)
-    end
-    dffs[id]=e.name
+    verifyBindings(e.name,id)
+    dffs[id], dffElements[id]=e.name,e
+    inc('replace')
     return true
 end
 function engineLoadTXD(data)
@@ -177,7 +275,7 @@ end
 function engineImportTXD(e,id)
     assert(elements[e] and allocated[id])
     inc('imports')
-    if reuseIDs and e.seen[id] then inc('duplicateImport'); return false end
+    if (preload or reuseIDs) and e.seen[id] then inc('duplicateImport'); return false end
     if faults and not failedImport and next(e.seen) then
         inc('rejectedSharedImport')
         failedImport=true
@@ -206,11 +304,33 @@ function begin(mode)
     cmd('lootbayperf',mode)
     source=resourceRoot
     emit('onClientResourceStart')
-    emit('customMap:enter',7300,1100,25,-110,1103.45)
+    emit('customMap:enter',7300,1100,25,-110,1103.45,1)
 end
 function finish()
     source=resourceRoot
     emit('customMap:leave')
+end
+function interruptVisits()
+    local function enter()
+        source=resourceRoot
+        emit('customMap:enter',7300,1100,25,-110,1103.45,1)
+    end
+    local function advance(n)
+        for i=1,n do step(25,-110,0,0) end
+    end
+    advance(10)
+    assert(reqCount>0 and not next(allocated), 'Expected downloads before model creation')
+    finish()
+    enter()
+    for i=1,360 do
+        advance(20)
+        if snapshot().ids>=230 then break end
+    end
+    assert(snapshot().ids>=230 and not groundConfirmed(), 'Expected a partial scene')
+    finish()
+    advance(15)
+    assert(snapshot().ids>0, 'Expected gradual release')
+    enter()
 end
 function step(x,y,d,s)
     localPlayer.x,localPlayer.y,dir,speed=x,y,d,s
@@ -335,6 +455,8 @@ class Coverage:
 
 def run(resource,args):
     meta=ET.parse(resource/'meta.xml')
+    version=tuple(map(int,meta.find('info').get('version','0.0').split('.')[:2]))
+    preload=version >= (4,4)
     def make_lua():
         return LuaRuntime(encoding='latin-1',unpack_returned_tuples=True)
     lua=make_lua()
@@ -345,6 +467,8 @@ def run(resource,args):
     G.latency=args.latency
     G.reuseIDs=args.recycle_ids
     G.faults=args.faults
+    G.preload=preload
+    G.streamingAPI=preload and not args.legacy
     @lru_cache(maxsize=256)
     def cached(path):return (resource/path).read_bytes()
     G.readBytes=lambda path,pos,n:cached(path)[pos:pos+n]
@@ -357,6 +481,11 @@ def run(resource,args):
     G.tricounts=lua.table_from(count)
     G.solids=lua.table_from({k:v[2] for k,v in ref.customMapModels.items()})
     G.required=lua.table_from({k:lua.table_from(list(v[3].values())) for k,v in ref.customMapModels.items()})
+    locations={}
+    for rows in (ref.customMapData,ref.customMapHLODs):
+        for row in rows.values():
+            locations.setdefault(row[1],[]).append([row[2],row[3],row[4]])
+    G.locations=lua.table_from(locations,recursive=True)
     cov=Coverage(resource,ref.customMapData,ref.customMapModels)
     near,floors=cov.probe(25)
     G.floors=lua.table_from({k:True for k in floors})
@@ -365,6 +494,14 @@ def run(resource,args):
             path=resource/node.get('src')
             lua.execute(path.read_bytes(),name=str(path))
     G.begin(args.mode)
+    if args.interrupt:
+        assert preload, 'Interruption test requires version 4.4+'
+        G.interruptVisits()
+    if preload:
+        for _ in range(60*120):
+            if G.groundConfirmed():break
+            G.step(25,-110,0,0)
+        assert G.groundConfirmed(), 'Map not fully prepared within 120 simulated seconds'
     samples=[]
     checks=[]
     def sample(st):
@@ -394,17 +531,27 @@ def run(resource,args):
                 check(G.snapshot(),xa+d*prev)
     end=G.snapshot()
     ops={k:v-spawn_ops.get(k,0) for k,v in end.ops.items()}
+    if preload:
+        resident=dict(G.verifyJourney())
+        assert not end.ops.duplicateImport, 'Repeated TXD batch for same model ID'
+        assert resident['files']==len(files) and resident['models']==len(count)
+        assert resident['hd']==len(ref.customMapData) and resident['hlod']==len(ref.customMapHLODs)
     G.finish()
+    for _ in range(60*15):
+        if G.cleanupDone():break
+        G.step(25,-110,0,0)
     released=G.snapshot()
     assert not any((released.handles,released.elems,released.ids,released.txd)), "Resource leak"
     assert spawn.groundms is not None, "Spawn not confirmed"
     if args.faults:
-        assert end.ops.failedDownload and end.ops.rejectedSharedImport and spawn.groundms >= 5000
-        assert len(end.issues)==1 and 'obj_0083.col' in end.issues[1], list(end.issues.values())
-    elif not args.recycle_ids:
+        assert end.ops.failedDownload and end.ops.rejectedSharedImport
+        assert all('obj_0083.col' in issue for issue in end.issues.values()), list(end.issues.values())
+    elif preload or not args.recycle_ids:
         assert len(end.issues)==0, list(end.issues.values())
     route=np.array(samples[samples_at_spawn:])
     immediate,hits,totalfloors,hitfloors=map(int,np.sum(checks,axis=0))
+    if preload:
+        assert immediate==hits and totalfloors==hitfloors, 'Missing nearby collisions or floor'
     mb=lambda n: round(n/1024**2,2) if n is not None else None
     report=dict(resource=str(resource),mode=args.mode,cache='cold' if args.cold else 'warm',
         spawn=dict(wait_ms=spawn.groundms,requests_by_confirmation=spawn.groundFiles,
@@ -420,6 +567,11 @@ def run(resource,args):
             floor_expected=totalfloors,floor_loaded=hitfloors,ops=ops),
         released=dict(handles=released.handles,elements=released.elems,ids=released.ids,txd_bytes=released.txd),
         errors=list(end.issues.values())[:10])
+    if preload:
+        report['resident_at_ground_ready']=resident
+        report['traverse']['resident_unchanged']=True
+        # Preserve legacy field names. These are model totals, not rendered triangles.
+        report['traverse']['triangle_scope']='All HD objects plus visible HLOD sectors, before native culling'
     cov.probe.cache_clear()
     return report
 
@@ -429,6 +581,8 @@ if __name__=='__main__':
     p.add_argument('--cold',action='store_true',help='Missing files resolve after a fixed latency')
     p.add_argument('--recycle-ids',action='store_true',help='Recycle model IDs and reject repeat TXD imports')
     p.add_argument('--faults',action='store_true',help='Fail one spawn download and one shared TXD import')
+    p.add_argument('--legacy',action='store_true',help='Simulate MTA without native streaming reference functions')
+    p.add_argument('--interrupt',action='store_true',help='Cancel during transfer and again during scene creation, then re-enter')
     p.add_argument('--latency',type=int,default=3,help='Cold fetch callback delay in 1/60 s frames')
     p.add_argument('--mode',choices=['auto','baixo','medio','alto'],default='auto')
     p.add_argument('--speed',type=float,default=25.)

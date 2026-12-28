@@ -1,7 +1,9 @@
 local DEFAULT_DIMENSION = 7300
 local Z_OFFSET = 1100
 local GROUND_X, GROUND_Y, GROUND_Z = 25, -110, 3.45
-local SPAWN_WAIT = 60000
+-- A full first download may take several minutes. Expire stalled visits only.
+local STALL_MS = 120000
+local visitSerial = 0
 
 local function resolveDimension()
     local configured = tonumber(get("dimension"))
@@ -119,6 +121,19 @@ addEventHandler("customMap:setNoclip", resourceRoot, function(enabled)
     applyNoclip(client, enabled == true)
 end)
 
+local function watchProgress(player, visit)
+    if visit.timer and isTimer(visit.timer) then killTimer(visit.timer) end
+    visit.timer = setTimer(function()
+        if not isElement(player) or visits[player] ~= visit or not visit.pending then return end
+        visit.timer = nil
+        local inside = getElementDimension(player) == DIMENSION
+        leave(player, inside)
+        if inside then
+            outputChatBox("[Loot Bay] O carregamento parou por 2 minutos. Tente entrar novamente.", player, 255, 205, 120)
+        end
+    end, STALL_MS, 1)
+end
+
 local function enterMap(player)
     if not isElement(player) then return end
     -- A command can arrive while the client is still loading the Lua scripts.
@@ -130,7 +145,7 @@ local function enterMap(player)
     local existing = visits[player]
     local previous
     if existing then
-        if isTimer(existing.timer) then killTimer(existing.timer) end
+        if existing.pending then return end
         previous = existing
         previous.pending = true
     else
@@ -143,6 +158,8 @@ local function enterMap(player)
         }
     end
     visits[player] = previous
+    visitSerial = visitSerial + 1
+    previous.serial, previous.progress = visitSerial, 0
     returnOnSpawn[player] = nil
 
     local vehicle = getPedOccupiedVehicle(player)
@@ -158,18 +175,8 @@ local function enterMap(player)
     setElementFrozen(player, true)
     setElementVelocity(player, 0, 0, 0)
     triggerClientEvent(player, "customMap:enter", resourceRoot, DIMENSION, Z_OFFSET,
-        GROUND_X, GROUND_Y, GROUND_Z + Z_OFFSET)
-    previous.timer = setTimer(function()
-        if not isElement(player) or visits[player] ~= previous then return end
-        if getElementDimension(player) ~= DIMENSION then
-            leave(player, false)
-            return
-        end
-        -- A slow download or broken collision must never release the player into empty space.
-        previous.timer = nil
-        leave(player, true)
-        outputChatBox("[Loot Bay] O piso não carregou a tempo. Você voltou ao ponto de origem.", player, 255, 205, 120)
-    end, SPAWN_WAIT, 1)
+        GROUND_X, GROUND_Y, GROUND_Z + Z_OFFSET, previous.serial)
+    watchProgress(player, previous)
 end
 
 addEvent("customMap:clientReady", true)
@@ -185,13 +192,44 @@ end)
 addCommandHandler("lootbay", enterMap, false, false)
 addCommandHandler("tp", enterMap, false, false)
 
-addEvent("customMap:groundReady", true)
-addEventHandler("customMap:groundReady", resourceRoot, function()
+local function pendingVisit(serial)
     if not client or source ~= resourceRoot then return end
     local visit = visits[client]
-    if not visit or not visit.pending or getElementDimension(client) ~= DIMENSION then return end
+    if visit and visit.pending and visit.serial == serial and getElementDimension(client) == DIMENSION then
+        return visit
+    end
+end
+
+addEvent("customMap:loadingProgress", true)
+addEventHandler("customMap:loadingProgress", resourceRoot, function(serial, completed)
+    local visit = pendingVisit(serial)
+    if visit and type(completed) == "number" and completed > visit.progress
+        and completed <= 65535 and completed == math.floor(completed) then
+        visit.progress = completed
+        watchProgress(client, visit)
+    end
+end)
+
+addEvent("customMap:loadFailed", true)
+addEventHandler("customMap:loadFailed", resourceRoot, function(serial, reason)
+    if not pendingVisit(serial) then return end
+    leave(client, true)
+    local message = "Não foi possível preparar o mapa. Tente /lootbayperf baixo antes de entrar novamente."
+    if reason == "download" then
+        message = "O download de um arquivo falhou. Tente /lootbay novamente."
+    elseif reason == "ground" then
+        message = "Não foi possível confirmar o chão da entrada. Você voltou ao ponto de origem."
+    end
+    outputChatBox("[Loot Bay] " .. message, client, 255, 205, 120)
+end)
+
+addEvent("customMap:groundReady", true)
+addEventHandler("customMap:groundReady", resourceRoot, function(serial)
+    local visit = pendingVisit(serial)
+    if not visit then return end
     visit.pending = false
     if isTimer(visit.timer) then killTimer(visit.timer) end
+    visit.timer = nil
     setElementFrozen(client, visit.frozen)
 end)
 

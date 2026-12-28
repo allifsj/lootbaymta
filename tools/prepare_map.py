@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 
 import numpy as np
 from lupa.lua51 import LuaRuntime
+from texture_batches import texture_batches
 
 
 def require(ok, message):
@@ -138,10 +139,14 @@ def main(root, write):
         bounds.append("  " + name + "={" + ",".join(map(str, extents.astype(int))) + "},")
     require(assets == used, f"Unresolved assets: {assets ^ used}")
     output = root / "map_bounds.lua"
+    texture_table = root / "map_texture_batches.lua"
+    batches = texture_batches(root, models)
     expected = "\n".join([*bounds, "}", ""])
     if write:
         output.write_text(expected, encoding="utf-8", newline="\n")
+        texture_table.write_text(batches, encoding="utf-8", newline="\n")
     require(output.read_text(encoding="utf-8") == expected, "Outdated map_bounds.lua")
+    require(texture_table.read_text(encoding="utf-8") == batches, "Outdated map_texture_batches.lua")
     print(f"{len(files)} assets, {len(positions)} placements, {indexed}/{total} faces "
           f"in {groups} groups, {changed} COL files written.")
 

@@ -1,6 +1,6 @@
 -- From the resource directory, run with Lua 5.1.
 local commands, events, timers = {}, {}, {}
-local lastEvent, message
+local lastEvent, message, serial
 root, resourceRoot = {}, {}
 client = {x = 123, y = 321, z = 10, dimension = 12, interior = 2, frozen = false}
 source = resourceRoot
@@ -23,7 +23,10 @@ function setElementFrozen(e, frozen) e.frozen = frozen end
 function setElementVelocity() end
 function getPedOccupiedVehicle() return false end
 function isPedDead() return false end
-function triggerClientEvent(_, name) lastEvent = name end
+function triggerClientEvent(_, name, _, _, _, _, _, _, id)
+    lastEvent = name
+    if name == "customMap:enter" then serial = assert(id) end
+end
 function outputChatBox(text) message = text end
 function setTimer(fn) timers[fn] = true return fn end
 function isTimer(fn) return timers[fn] end
@@ -44,7 +47,13 @@ assert(not lastEvent)
 
 commands.lootbay(client)
 assert(client.frozen and client.dimension == 7300 and lastEvent == "customMap:enter")
+local first = serial
+local originalTimer = next(timers)
+events["customMap:loadingProgress"](serial, 300)
+assert(not timers[originalTimer] and client.frozen)
 local timeout = next(timers)
+events["customMap:loadingProgress"](serial, 300)
+assert(next(timers) == timeout)
 timers[timeout] = nil
 timeout()
 atOrigin()
@@ -52,14 +61,19 @@ assert(not client.frozen and lastEvent == "customMap:leave" and message)
 
 commands.tp(client)
 commands.tp(client)
-events["customMap:groundReady"]()
+events["customMap:groundReady"](first)
+assert(client.frozen and serial ~= first)
+events["customMap:groundReady"](serial)
 assert(not next(timers) and not client.frozen and client.dimension == 7300)
 commands.sairlootbay(client)
 atOrigin()
-
+commands.tp(client)
+events["customMap:loadFailed"](serial, "download")
+assert(not client.frozen and not next(timers))
+atOrigin()
 client.frozen = true
 commands.tp(client)
-events["customMap:groundReady"]()
+events["customMap:groundReady"](serial)
 commands.sairlootbay(client)
 assert(client.frozen)
 atOrigin()

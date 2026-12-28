@@ -41,13 +41,6 @@ As 1.314 texturas são divididas em 261 dicionários (TXDs) compartilhados. Se o
 
 A simulação em Lua 5.1 verificou todos os arquivos, modelos, materiais, posições e colisões no momento da liberação do jogador. O percurso de teste foi de 1.740 m a 25 m/s, com 349 amostras. Os quatro perfis passaram por 3.159 verificações de colisão próxima e pelos 87 pontos da rota onde existe piso na altitude testada.
 
-| Operações do recurso durante o percurso em modo automático | 4.3 | 4.4 |
-| --- | ---: | ---: |
-| Solicitações de arquivo após estabilizar a entrada | 1.598 | 0 |
-| Modelos DFF carregados no percurso | 805 | 0 |
-| Dados de textura lidos durante o percurso | cerca de 135 MiB | 0 MiB |
-
-O teste registra chamadas feitas pelo recurso. O motor ainda decide o que renderizar a cada quadro. A simulação não mede FPS reais, tempo de download, uso total de RAM ou VRAM. O ZIP também foi verificado com inicialização e reinicialização em um servidor MTA 1.6 local.
 
 
 

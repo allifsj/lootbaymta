@@ -192,7 +192,7 @@ initRegistry()
 -- One model slot per unique DFF and one object per placement. Never release
 -- a slot on movement, camera rotation, profile changes or sector switches.
 local built, modelCount, txdCount, txdBytes, sectorCount = 0, 0, 0, 0, 0
-local visit, resident, savedOcclusions, disableNoclip
+local visit, resident, savedOcclusions, savedHeatHaze, disableNoclip
 local statsVisible, hudAttached, renderAttached = false, false, false
 local screenW, screenH = guiGetScreenSize()
 local smoothFPS, frameMs, lastAutoAdjust = 60, 1000 / 60, 0
@@ -492,6 +492,10 @@ local function updateRenderHooks()
 end
 
 local function applyEnvironment()
+    if not savedHeatHaze then
+        savedHeatHaze = {getHeatHaze()}
+        setHeatHaze(0)
+    end
     if savedOcclusions == nil then
         savedOcclusions = getOcclusionsEnabled()
         if savedOcclusions then
@@ -501,6 +505,10 @@ local function applyEnvironment()
 end
 
 local function restoreEnvironment()
+    if savedHeatHaze then
+        setHeatHaze(unpack(savedHeatHaze))
+        savedHeatHaze = nil
+    end
     if savedOcclusions ~= nil then
         setOcclusionsEnabled(savedOcclusions)
         savedOcclusions = nil

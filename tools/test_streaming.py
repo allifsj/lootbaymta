@@ -38,6 +38,10 @@ function getElementInterior() return 0 end
 function getElementModel(e) return e.id end
 function getOcclusionsEnabled() return true end
 function setOcclusionsEnabled() return true end
+local originalHaze = {90, 4, 10, 20, 70, 75, 80, 90, false}
+local haze = originalHaze
+function getHeatHaze() return unpack(haze) end
+function setHeatHaze(...) haze = {...} return true end
 function setElementDimension(e,d) e.dim=d return true end
 function setElementAlpha(e,a) e.alpha=a return true end
 function setElementPosition(e,x,y,z) e.x,e.y,e.z=x,y,z return true end
@@ -308,7 +312,11 @@ function begin(mode)
 end
 function finish()
     source=resourceRoot
+    assert(getHeatHaze() == 0, 'Heat haze active during visit')
     emit('customMap:leave')
+    for i, value in ipairs(originalHaze) do
+        assert(haze[i] == value, 'Heat haze setting not restored: '..i)
+    end
 end
 function interruptVisits()
     local function enter()
